@@ -21,6 +21,14 @@ test("read-only web API exposes only visible documents in its configured space",
     expect(lib.scope).toBe("shared");
     expect(lib.docs).toHaveLength(1);
     expect(lib.docs[0]).toMatchObject({ title: input.title, keywords: input.tags, body: input.content + "\n" });
+    const combined = startMemoryWeb({ root, scope: "both", port: 0 });
+    try {
+      const both = await (await fetch(new URL("/api/library", combined.url))).json();
+      expect(both.scope).toBe("both");
+      expect(both.docs.map(d => [d.space, d.name, d.summary]).sort()).toEqual([
+        ["private", shared.name, "private-only"], ["shared", shared.name, input.summary],
+      ]);
+    } finally { await combined.stop(true); }
     expect((await get("/server.js")).status).toBe(404);
     expect((await get("/", { method: "POST" })).status).toBe(405);
     expect((await get("/", { headers: { host: "example.org" } })).status).toBe(403);

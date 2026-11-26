@@ -11,7 +11,8 @@ const headers = {
 };
 
 export function startMemoryWeb({ root, scope = "shared", port = DEFAULT_PORT }) {
-  if (!["shared", "private"].includes(scope)) throw new Error("Choose one --space: shared or private.");
+  if (!["shared", "private", "both"].includes(scope)) throw new Error("Choose --space shared, private or both.");
+  const spaces = scope === "both" ? ["shared", "private"] : [scope];
   const store = createMemoryStore(root);
   return Bun.serve({ hostname: "127.0.0.1", port, async fetch(req, server) {
     if (![ `127.0.0.1:${server.port}`, `localhost:${server.port}` ].includes(req.headers.get("host"))) return new Response(null, { status: 403, headers });
@@ -24,14 +25,14 @@ export function startMemoryWeb({ root, scope = "shared", port = DEFAULT_PORT }) 
       return new Response(file, { headers });
     }
     try {
-      const docs = await store.connection(scope, db => store.rows(db)
+      const docs = (await Promise.all(spaces.map(space => store.connection(space, db => store.rows(db)
         .filter(r => r.name === "MEMORY.md" || RECORD_FILENAME.test(r.name))
         .map(({ name, raw }) => {
           const { metadata, body } = decode(raw);
-          const m = metadata ?? legacyMetadata(scope, name, body);
-          return { name, body, type: m.type, title: m.title || (m.type === "session" ? m.summary : m.topic),
+          const m = metadata ?? legacyMetadata(space, name, body);
+          return { space, name, body, type: m.type, title: m.title || (m.type === "session" ? m.summary : m.topic),
             summary: m.summary, date: m.date, updated: m.updated_at, keywords: [...(m.tags ?? []), ...(m.aliases ?? [])] };
-        }));
+        }))))).flat();
       docs.sort((a,b) => b.date.localeCompare(a.date) || b.updated.localeCompare(a.updated));
       return Response.json({ scope, docs }, { headers });
     } catch {
