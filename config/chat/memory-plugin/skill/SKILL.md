@@ -32,7 +32,15 @@ change between pages. `memory_record` requires a unique `requestId` selected
 before the first call; retry with the same ID and content after a lost response.
 `memory_update` requires `expectedRevision` and the complete Markdown body, or
 the complete selected section including its heading when `section` is supplied.
-Omit `name` for `MEMORY.md` or give an existing session filename.
+Omit `name` for `MEMORY.md` or give an existing session or topic filename.
+To replace several disjoint sections together, read each section at the same
+revision, then pass `edits: [{section, content}, ...]` instead of top-level
+`section`/`content`. The entire batch succeeds or fails together.
+Use `memory_topic_upsert` (CLI: `topic-upsert --input FILE|-`) for durable
+reference cards. Supply `slug`, `title`, `summary`, Markdown `content`, and
+optionally string arrays `aliases` and `tags`. On creation omit `expectedRevision`;
+on replacement read the full card first and supply its revision. Recall lists
+cards separately from recent sessions; read `topic-<slug>.md` for details.
 `memory_delete` takes the existing session filename and its current `expectedRevision`.
 Inspect `isError` before treating a call as successful. No separate CLI write or
 manual index rebuild is needed after a successful MCP call.

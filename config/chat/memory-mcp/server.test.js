@@ -104,12 +104,17 @@ test("stdio initialize/list/call defaults to shared and cannot expose private da
   const { client, diagnostics } = await connect(root);
   const { tools } = await client.listTools();
   expect(tools.map((tool) => tool.name)).toEqual([
-    "memory_recall", "memory_search", "memory_read", "memory_record", "memory_update", "memory_delete",
+    "memory_recall", "memory_search", "memory_read", "memory_record", "memory_topic_upsert", "memory_update", "memory_delete",
   ]);
   expect(tools.find((tool) => tool.name === "memory_delete").annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
   expect(JSON.stringify(await result(client, "recall"))).not.toContain("private-marker");
   expect((await result(client, "search", { query: "private-marker" })).matches).toBe(0);
   expect((await result(client, "read", { name: "MEMORY.md" })).results).toHaveLength(1);
+  const card = await result(client, "topic_upsert", { slug: "kit", title: "Kit", summary: "Packing list", content: "# Kit\n## One\na\n## Two\nb" });
+  const updated = await result(client, "update", { name: card.name, expectedRevision: card.revision, edits: [
+    { section: "One", content: "## One\nfirst" }, { section: "Two", content: "## Two\nsecond" },
+  ] });
+  expect((await result(client, "read", { name: card.name })).results[0]).toMatchObject({ revision: updated.revision, text: "# Kit\n## One\nfirst\n\n## Two\nsecond\n\n" });
   for (const scope of ["private", "both"]) {
     for (const [name, input] of [["recall", {}], ["search", { query: "private-marker" }], ["read", { name: "MEMORY.md" }], ["record", record]]) {
       const response = await call(client, name, { ...input, scope });

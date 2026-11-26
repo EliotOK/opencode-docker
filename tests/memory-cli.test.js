@@ -275,3 +275,60 @@ test("dash-prefixed queries work after -- and traversal errors cannot read outsi
   expect(JSON.parse(result.stderr).error.message).toContain("without directories");
   expect(await readdir(root)).toEqual([]);
 });
+
+test("hook-agy-session-start returns read-only SessionStart injectSteps and respects space and limit", async () => {
+  const { root, call } = await fixture();
+  const hookStdin = JSON.stringify({
+    conversationId: "conv-1",
+    workspacePaths: [root],
+    hookEventName: "SessionStart",
+    cwd: root,
+  });
+
+  // Absent spaces stay strictly read-only and emit empty injectSteps.
+  const empty = call(["hook-agy-session-start", "--space=both"], hookStdin);
+  expect(empty.status).toBe(0);
+  expect(empty.stderr).toBe("");
+  expect(JSON.parse(empty.stdout)).toEqual({ injectSteps: [] });
+  expect(await readdir(root)).toEqual([]);
+
+  // Seed shared and private spaces.
+  await mkdir(path.join(root, ".sessions/casual"), { recursive: true });
+  await writeFile(path.join(root, ".sessions/MEMORY.md"), "# Shared\n## Summary\nshared-pref\n## Detail\nshared-hidden\n");
+  await writeFile(path.join(root, ".sessions/casual/MEMORY.md"), "# Private\n## 速览摘要\nprivate-pref\n## 正文\nprivate-hidden\n");
+  expect(call(["import", "--source", root, "--space=both"]).status).toBe(0);
+  expect(call(["record", "--space=private", "--input=-", "--request-id=hook-rec-1"], JSON.stringify(record)).status).toBe(0);
+
+  // Default space is shared only (never leaks private).
+  const sharedOnly = call(["hook-agy-session-start"], hookStdin);
+  expect(sharedOnly.status).toBe(0);
+  const sharedPayload = JSON.parse(sharedOnly.stdout);
+  expect(sharedPayload.injectSteps).toHaveLength(1);
+  const sharedMsg = sharedPayload.injectSteps[0].systemMessage.systemMessage;
+  expect(sharedMsg).toContain('<workspace_memory_boot spaces="shared">');
+  expect(sharedMsg).toContain("shared-pref");
+  expect(sharedMsg).not.toContain("shared-hidden");
+  expect(sharedMsg).not.toContain("private-pref");
+  expect(sharedMsg).toContain("</workspace_memory_boot>");
+
+  // Explicit --space=both includes both summaries and recent records.
+  const both = call(["hook-agy-session-start", "--space=both"], hookStdin);
+  expect(both.status).toBe(0);
+  const bothMsg = JSON.parse(both.stdout).injectSteps[0].systemMessage.systemMessage;
+  expect(bothMsg).toContain('<workspace_memory_boot spaces="shared,private">');
+  expect(bothMsg).toContain("shared-pref");
+  expect(bothMsg).toContain("private-pref");
+  expect(bothMsg).toContain("Use the CLI");
+  expect(bothMsg).not.toContain("private-hidden");
+
+  // --limit cleanly bounds message length while keeping the closing tag intact.
+  const bounded = call(["hook-agy-session-start", "--space=both", "--limit=320"], hookStdin);
+  expect(bounded.status).toBe(0);
+  const boundedMsg = JSON.parse(bounded.stdout).injectSteps[0].systemMessage.systemMessage;
+  expect(boundedMsg.length).toBeLessThanOrEqual(320);
+  expect(boundedMsg).toContain("[truncated at 320 chars;");
+  expect(boundedMsg.endsWith("</workspace_memory_boot>")).toBe(true);
+
+  // Unsupported flags fail with USAGE (exit 2).
+  expect(call(["hook-agy-session-start", "--section=Summary"]).status).toBe(2);
+});

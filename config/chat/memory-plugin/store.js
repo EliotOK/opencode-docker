@@ -3,7 +3,7 @@ import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFil
 import { constants } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { decode, encode, legacyMetadata, oneLine, SESSION_FILENAME } from "./format.js";
+import { decode, encode, legacyMetadata, oneLine, documentType, RECORD_FILENAME } from "./format.js";
 import { descriptor, overview, sections, replaceSection } from "./sections.js";
 
 const revision = (text) => createHash("sha256").update(text).digest("hex");
@@ -12,7 +12,7 @@ const limitText = (text, limit) => ({ text: text.slice(0, limit), truncated: tex
 
 export function sessionMetadata(scope, name, document, id) {
   const metadata = document.metadata ?? legacyMetadata(scope, name, document.body);
-  if (metadata.type !== "session") throw new Error(`Expected session metadata in ${name}.`);
+  if (metadata.type !== documentType(name)) throw new Error(`Expected ${documentType(name)} metadata in ${name}.`);
   if (document.metadata && id !== undefined && metadata.id !== id) throw new Error("Document metadata identity changed.");
   return id === undefined ? metadata : { ...metadata, id };
 }
@@ -40,7 +40,7 @@ export class MemoryStore {
   relative(scope, name) {
     if (!(scope in roots)) throw new Error("Invalid memory scope.");
     if (name === "MEMORY.md") return path.join(roots[scope], name);
-    if (name !== "INDEX.md" && (typeof name !== "string" || !SESSION_FILENAME.test(name))) {
+    if (name !== "INDEX.md" && (typeof name !== "string" || !RECORD_FILENAME.test(name))) {
       throw new Error("Use a memory filename returned by recall/search/record, without directories.");
     }
     return path.join(scope === "shared" ? ".sessions" : roots.private, name);
@@ -166,7 +166,9 @@ export class MemoryStore {
       spaces.push({
         scope,
         memory: { name: "MEMORY.md", metadata: document.metadata, revision: revision(text), ...overview(document.body) },
-        recent: entries.slice(0, 5).map((entry) => this.indexLine(entry)),
+        recent: entries.filter(e => e.metadata.type === "session").slice(0, 5).map((entry) => this.indexLine(entry)),
+        topics: entries.filter(e => e.metadata.type === "topic").map(({ name, metadata: { title, summary, aliases = [], updated_at } }) =>
+          ({ name, title, summary, aliases, updated_at })),
       });
     }
     return { spaces };
@@ -181,7 +183,7 @@ export class MemoryStore {
       if (error.code !== "ENOENT") throw error;
     }
     return ["MEMORY.md", ...entries.filter((entry) => entry.isFile() &&
-      SESSION_FILENAME.test(entry.name)).map((entry) => entry.name).sort().reverse()];
+      RECORD_FILENAME.test(entry.name)).map((entry) => entry.name).sort().reverse()];
   }
 
   async entries(scope) {
@@ -205,7 +207,7 @@ export class MemoryStore {
   }
 
   async indexText(scope) {
-    const entries = await this.entries(scope);
+    const entries = (await this.entries(scope)).filter(e => e.metadata.type === "session");
     return `# Memory index\n\n<!-- Generated from record metadata; edit the records, then rebuild. -->\n\n${entries.map((entry) => this.indexLine(entry)).join("\n")}\n`;
   }
 
@@ -314,11 +316,37 @@ export class MemoryStore {
     return (raw || (await this.names(scope)).includes(name)) ? { raw } : null;
   }
 
-  async update(agent, { name = "MEMORY.md", content, expectedRevision, section, scope = "default", share = false }) {
+  async topic_upsert(agent, input) {
+    const { slug, title, summary, content, expectedRevision } = input;
+    const [scope] = this.scopes(agent, input.scope, true, input.share === true);
+    if (typeof slug !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 80) throw new Error("Invalid topic slug.");
+    if ([title, summary, content].some(v => typeof v !== "string" || !v.trim()) || JSON.stringify(input).length > 100000) throw new Error("Provide title, summary and content within 100000 characters.");
+    if (decode(content.trim()).metadata) throw new Error("Pass only the Markdown body.");
+    const name = `topic-${slug}.md`, logicalPath = this.relative(scope, name);
+    return this.locked(async () => {
+      const row = await this.sessionForWrite(scope, name);
+      if (row ? revision(row.raw) !== expectedRevision : expectedRevision !== undefined) throw new Error("Topic revision mismatch. Read the card before replacing it.");
+      const now = new Date().toISOString();
+      const metadata = row ? sessionMetadata(scope, name, decode(row.raw), row.id) : {
+        schema_version: 1, type: "topic", topic: slug, id: `topic-${randomUUID()}`, created_at: now, date: now.slice(0, 10),
+      };
+      const raw = encode({ ...metadata, title, summary, updated_at: now,
+        ...(input.aliases === undefined ? {} : { aliases: input.aliases }), ...(input.tags === undefined ? {} : { tags: input.tags }),
+      }, `${content.trim()}\n`);
+      await this.atomic(logicalPath, raw);
+      return { scope, name, logicalPath, id: metadata.id, revision: revision(raw) };
+    }, scope);
+  }
+
+  async update(agent, { name = "MEMORY.md", content, expectedRevision, section, edits, scope = "default", share = false }) {
     const [space] = this.scopes(agent, scope, true, share === true);
     const relative = this.relative(space, name);
     if (name === "INDEX.md") throw new Error("INDEX.md is derived and cannot be updated.");
-    if (typeof content !== "string" || !content.trim() || content.length > 100000) {
+    if (edits !== undefined) {
+      if (content !== undefined || section !== undefined || !Array.isArray(edits) || !edits.length ||
+          JSON.stringify(edits).length > 100000 || edits.some(e => !e || typeof e.section !== "string" || typeof e.content !== "string" ||
+            Object.keys(e).length !== 2)) throw new Error("Provide only a non-empty edits array of {section, content} pairs within 100000 characters.");
+    } else if (typeof content !== "string" || !content.trim() || content.length > 100000) {
       throw new Error("Memory content must be non-empty and at most 100000 characters.");
     }
     return this.locked(async () => {
@@ -328,10 +356,28 @@ export class MemoryStore {
       const previous = longTerm ? await this.text(await this.source(space, name)) : session.raw;
       if (revision(previous) !== expectedRevision) throw new Error(`Memory changed since it was read. Read ${name} again and merge your changes.`);
       const document = decode(previous);
-      if (decode(content.trim()).metadata) throw new Error("Pass only the Markdown body to update; the plugin preserves metadata automatically.");
+      if (content !== undefined && decode(content.trim()).metadata) throw new Error("Pass only the Markdown body to update; the plugin preserves metadata automatically.");
       const now = new Date().toISOString();
       const metadata = longTerm ? await this.updateMetadata(space, document, now) : sessionMetadata(space, name, document, session.id);
       if (longTerm && metadata.type !== "long_term") throw new Error("MEMORY.md must have long_term metadata.");
+      if (edits) {
+        const headings = sections(document.body);
+        const targets = edits.map(edit => {
+          const matches = headings.filter(h => h.title === edit.section);
+          if (matches.length !== 1) throw new Error(`Missing or ambiguous section: ${edit.section}`);
+          return { ...matches[0], ...edit };
+        }).sort((a, b) => b.start - a.start);
+        if (targets.some((t, i) => i && t.end > targets[i - 1].start)) throw new Error("Overlapping section edits.");
+        let body = document.body, raw = previous;
+        for (const target of targets) {
+          const replacement = replaceSection(document.body.slice(target.start, target.end), target.section, target.content);
+          body = body.slice(0, target.start) + replacement + body.slice(target.end);
+          if (body.length > 100000) throw new Error("Memory content must be at most 100000 characters.");
+          raw = encode({ ...metadata, updated_at: now }, body);
+          raw = await this.atomic(relative, raw, { section: target.section }) ?? raw;
+        }
+        return { scope: space, name, sections: edits.map(e => e.section), revision: revision(raw) };
+      }
       const body = section === undefined ? `${content.trim()}\n` : replaceSection(document.body, section, content);
       if (body.length > 100000) throw new Error("Memory content must be at most 100000 characters.");
       const text = encode({ ...metadata, updated_at: now }, body);

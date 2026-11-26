@@ -1,10 +1,13 @@
 import path from "node:path";
 import { createMemoryStore } from "./backend.js";
-import { SESSION_FILENAME } from "./format.js";
+import { RECORD_FILENAME } from "./format.js";
+import { formatBootMessage } from "./agy-hook.js";
 
 const scope = { type: "string", enum: ["default", "shared", "private", "both"], default: "default" };
 const writeScope = { scope, share: { type: "boolean", default: false } };
 const text = { type: "string" };
+const strings = { type: "array", items: text };
+const edits = { type: "array", minItems: 1, items: { type: "object", properties: { section: text, content: text }, required: ["section", "content"], additionalProperties: false } };
 const expectedRevision = { type: "string", pattern: "^[a-f0-9]{64}$", description: "Full document revision returned by read." };
 const definitions = [
   ["recall", "Start-of-session review: summary/navigation, section titles, and five recent entries. Without a summary, bodies of at most 2000 characters are returned in full (mode=full); longer files report missing summaries (mode=overview). Use section reads for details. serious/build/plan shared only; casual both spaces.", {}, []],
@@ -16,9 +19,11 @@ const definitions = [
     { topic: text, goal: text, conclusion: text, details: text, decisions: text, nextSteps: text, preferences: text,
       ...writeScope }, ["topic", "goal", "conclusion", "details"]],
   ["update", "Update the Markdown body of MEMORY.md (default) or an existing session record. Read all pages of the selected section or full body first. Section content includes its unchanged heading title/level and nested sections; the rest of the body stays unchanged. Metadata, including the stored summary, is preserved except updated_at. Stale revisions fail. Respect recording consent. serious/build shared only; casual defaults private, shared requires explicit consent and share=true. plan cannot update.",
-    { name: { type: "string", pattern: `^MEMORY\\.md$|${SESSION_FILENAME.source}` }, content: text, expectedRevision, section: { type: "string", description: "Optional exact heading title. Read all section pages first; content replaces only that section including nested sections and must retain its heading title/level. Other sections remain unchanged. Revision covers the full file." }, ...writeScope }, ["content", "expectedRevision"]],
+     { name: { type: "string", pattern: `^MEMORY\\.md$|${RECORD_FILENAME.source}` }, content: text, edits: { ...edits, description: "Instead of content/section, replace disjoint sections together. Read all selected sections first." }, expectedRevision, section: text, ...writeScope }, ["expectedRevision"]],
+  ["topic_upsert", "Create or replace a durable topic card. For replacement read the entire card and pass its revision; omit revision for creation. Same write consent as update.",
+    { slug: text, title: text, summary: text, aliases: strings, tags: strings, content: text, expectedRevision, ...writeScope }, ["slug", "title", "summary", "content"]],
   ["delete", "Delete one existing session record only at the user's explicit request. Read it first to get its exact name and current revision. Requires SQLite v2; deletion retains history and removes the record from normal reads, search, recall, index and export. serious/build shared only; casual defaults private, shared requires explicit consent and share=true. plan cannot delete.",
-    { name: { type: "string", pattern: SESSION_FILENAME.source }, expectedRevision, ...writeScope }, ["name", "expectedRevision"]],
+     { name: { type: "string", pattern: RECORD_FILENAME.source }, expectedRevision, ...writeScope }, ["name", "expectedRevision"]],
 ];
 
 // OpenCode 2.2.5 Plugin.define is an identity helper. Exporting its documented
@@ -30,6 +35,30 @@ export default {
     const root = ctx.options.root ?? process.env.MEMORY_ROOT;
     if (typeof root !== "string" || !path.isAbsolute(root)) throw new Error("Memory root must be an absolute directory.");
     const store = createMemoryStore(root, { backend });
+    if (ctx.options.autoRecall === true) {
+      // Context hooks edit one outgoing request, not the stored transcript.
+      // Reattach the startup snapshot on continuations without rereading SQLite.
+      const snapshots = new Map();
+      await ctx.session.hook("context", async ({ sessionID, agent, system }) => {
+        if (!sessionID || !["serious", "casual", "build", "plan"].includes(agent)) return;
+        const key = JSON.stringify([sessionID, agent]);
+        try {
+          const resources = store.scopes(agent);
+          await ctx.permission.assert({ sessionID, agent, action: "memory_recall", resources });
+          let snapshot = snapshots.get(key);
+          if (snapshot === undefined) {
+            snapshot = formatBootMessage(await store.recall(agent));
+          }
+          snapshots.delete(key);
+          snapshots.set(key, snapshot);
+          if (snapshots.size > 128) snapshots.delete(snapshots.keys().next().value);
+          if (snapshot && !system.some(part => part.text === snapshot)) system.push({ type: "text", text: snapshot });
+        } catch {
+          // A denied recall or unavailable store must not block a normal turn.
+          snapshots.delete(key);
+        }
+      });
+    }
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "memory", description: "Review, search, and maintain workspace memory." });
       for (const [name, description, properties, required] of definitions) {
@@ -38,7 +67,7 @@ export default {
           input: { type: "object", properties, required, additionalProperties: false },
           options: { namespace: "memory", codemode: true },
           execute: async (input, context) => {
-            const writing = name === "record" || name === "update" || name === "delete";
+            const writing = ["record", "update", "delete", "topic_upsert"].includes(name);
             const spaces = store.scopes(context.agent, input.scope, writing, input.share === true);
             if (name === "update" || name === "delete") {
               for (const key of Object.keys(input)) if (!Object.hasOwn(properties, key)) throw new Error(`Unknown input field: ${key}.`);

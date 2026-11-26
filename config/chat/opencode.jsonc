@@ -6,7 +6,7 @@
   "plugins": [
     {
       "package": "./memory-plugin",
-      "options": { "root": "/home/bun/workspace" }
+      "options": { "root": "/home/bun/workspace", "autoRecall": true }
     }
   ],
   // Keep the built-in coding prompts; workspace memory procedures live in AGENTS.md.

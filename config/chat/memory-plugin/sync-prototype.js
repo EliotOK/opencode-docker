@@ -1,6 +1,6 @@
 // Local sync engine. Runtime activation requires an explicit administrative upgrade.
 // The caller owns the connection and the authorization boundary.
-import { digest, decode, encode } from "./format.js";
+import { digest, decode, encode, RECORD_FILENAME } from "./format.js";
 import { sections } from "./sections.js";
 
 const fail = (message) => { throw new Error(message); };
@@ -229,7 +229,7 @@ export class SyncPrototype {
         !same(input.base, [...new Set(input.base)].sort()) || input.base.includes(input.id) ||
         !["section", "full", "delete", "create", "resolve"].includes(input.kind) ||
         (input.kind === "create" && (input.base.length !== 0 || typeof input.name !== "string" ||
-          !/^(MEMORY|\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)\.md$/.test(input.name))) ||
+          (input.name !== "MEMORY.md" && !RECORD_FILENAME.test(input.name)))) ||
         (!resolving && (input.kind === "section" ? !identifier(input.target) : input.target !== null)) ||
         (stamped && !canonicalTimestamp(input.updatedAt)) ||
         (resolving ? !(input.target === null ? manualBody(input.content) : identifier(input.target) && input.content === null)

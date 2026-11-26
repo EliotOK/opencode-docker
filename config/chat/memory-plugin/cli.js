@@ -7,6 +7,7 @@ import { upgradeSync, syncStatus } from "./upgrade.js";
 import { conflictName, documentConflicts } from "./sync-admin.js";
 import { MAX_SYNC_RAW, resolutionChoice } from "./sync-prototype.js";
 import { bootstrapLocal, transferLocal } from "./sync-local.js";
+import { formatAgySessionStart } from "./agy-hook.js";
 
 const help = `Usage: memory.sh <command> [OPTIONS]
 
@@ -24,9 +25,12 @@ Commands:
   migrate --source DIR      Alias for import; source is never modified
   export --destination DIR  Export raw Markdown to a new directory
   recall                    Review summary/navigation and five recent records
+  hook-agy-session-start    Output Antigravity SessionStart hook injectSteps JSON
   search QUERY              Search literal, whitespace-separated terms
   read NAME                 Read MEMORY.md, INDEX.md, or a returned filename
   record --input FILE|-      Save a topic from JSON and rebuild its index
+  topic-upsert --input FILE|- Create/replace a durable card (slug, title, summary, content;
+                            optional aliases/tags; expectedRevision required on replacement)
   update --input FILE|-      Update the Markdown body of MEMORY.md or a session record
   delete --input FILE|-      Delete a session record with a revision (SQLite v2 only)
 
@@ -56,6 +60,8 @@ Record JSON:
 Update JSON:
   {"content":"Complete merged Markdown body","expectedRevision":"from read"}
   Optional name selects an existing session record instead of MEMORY.md.
+  Topic card names also work. For an atomic batch use edits:[{section,content},...]
+  instead of top-level content/section, with one expectedRevision for all edits.
   Update changes the body and updated_at; the stored summary stays unchanged.
   Optional section selects one section to replace, including its
   unchanged heading title/level. Read every selected-section page first; for
@@ -102,9 +108,11 @@ const allowed = {
   migrate: ["root", "source", "space", "dry-run"],
   export: ["root", "destination", "space", "dry-run"],
   recall: ["root", "space"],
+  "hook-agy-session-start": ["root", "space", "limit"],
   search: ["root", "space", "limit"],
   read: ["root", "space", "limit", "offset", "section"],
   record: ["root", "space", "input", "request-id"],
+  "topic-upsert": ["root", "space", "input"],
   update: ["root", "space", "input"],
   delete: ["root", "space", "input"],
 };
@@ -144,7 +152,7 @@ function parse(args) {
   if (positional.length !== operands) usageError(`${command} requires ${operands} positional argument(s); quote a multi-word query.`);
   const space = options.space ?? "shared";
   if (!["shared", "private", "both"].includes(space)) usageError("--space must be shared, private, or both.");
-  const writing = ["record", "update", "delete", "resolve"].includes(command);
+  const writing = ["record", "topic-upsert", "update", "delete", "resolve"].includes(command);
   if (writing && space === "both") usageError("Write to one space at a time.");
   if (command === "conflicts" && space === "both") usageError("Conflict inspection requires one explicit space at a time.");
   if (localCommands.includes(command)) {
@@ -183,16 +191,21 @@ async function inputJSON(filename, command) {
   if (!input || typeof input !== "object" || Array.isArray(input)) usageError("Input must be a JSON object.");
   const [required, optional] = {
     record: [["topic", "goal", "conclusion", "details"], ["decisions", "nextSteps", "preferences"]],
-    update: [["content", "expectedRevision"], ["name", "section"]],
+    "topic-upsert": [["slug", "title", "summary", "content"], ["expectedRevision", "aliases", "tags"]],
+    update: [input.edits === undefined ? ["content", "expectedRevision"] : ["expectedRevision", "edits"], input.edits === undefined ? ["name", "section"] : ["name"]],
     delete: [["name", "expectedRevision"], []],
     resolve: [["name", "expectedRevision", "conflictToken"], ["branchId", "content"]],
   }[command];
   const fields = [...required, ...optional];
   for (const [key, value] of Object.entries(input)) {
     if (!fields.includes(key)) usageError(`Unknown input field: ${key}. Select memory space with --space.`);
+    if (["edits", "aliases", "tags"].includes(key)) {
+      if (!Array.isArray(value)) usageError(`${key} must be an array.`);
+      continue;
+    }
     if (typeof value !== "string") usageError(`${key} must be a string.`);
   }
-  for (const key of required) if (!input[key]?.trim()) usageError(`${key} must be a non-empty string.`);
+  for (const key of required) if (key !== "edits" && !input[key]?.trim()) usageError(`${key} must be a non-empty string.`);
   if (command === "record" && (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.topic) || input.topic.length > 80)) {
     usageError("topic must be an English/pinyin slug of at most 80 characters.");
   }
@@ -256,11 +269,15 @@ export async function run(args, env = process.env) {
   }
   if (command === "read") input.name = operand;
   for (const key of ["limit", "offset", "section"]) if (options[key] !== undefined) input[key] = options[key];
+  if (command === "hook-agy-session-start") {
+    const recalled = await store.recall(agent, { scope: space });
+    return { result: formatAgySessionStart(recalled, { limit: options.limit }) };
+  }
   if (command === "record") {
     const requestId = options["request-id"] ?? randomUUID();
     return { result: { ...await store.record(agent, input, `cli:${requestId}`), requestId } };
   }
-  return { result: await store[command](agent, input) };
+  return { result: await store[command === "topic-upsert" ? "topic_upsert" : command](agent, input) };
 }
 
 if (import.meta.main) {

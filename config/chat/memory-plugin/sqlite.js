@@ -6,7 +6,7 @@ import { chmodSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { MemoryStore, sessionMetadata } from "./store.js";
-import { decode, legacyMetadata, SESSION_FILENAME } from "./format.js";
+import { decode, legacyMetadata, RECORD_FILENAME } from "./format.js";
 import { SyncPrototype } from "./sync-prototype.js";
 import { transportMarker } from "./sync-role.js";
 
@@ -166,7 +166,7 @@ export class SQLiteMemoryStore extends MemoryStore {
 
   async delete(agent, { name, expectedRevision, scope = "default", share = false }) {
     const [space] = this.scopes(agent, scope, true, share === true);
-    if (typeof name !== "string" || !SESSION_FILENAME.test(name)) {
+    if (typeof name !== "string" || !RECORD_FILENAME.test(name)) {
       throw new Error("Delete requires a session record filename without directories; MEMORY.md and INDEX.md are protected.");
     }
     if (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision)) {

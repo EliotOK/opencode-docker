@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises
 import path from "node:path";
 import { MemoryStore } from "./store.js";
 import { SQLiteMemoryStore } from "./sqlite.js";
-import { decode, encode, legacyMetadata } from "./format.js";
+import { decode, encode, legacyMetadata, documentType } from "./format.js";
 
 const spaces = (scope) => {
   if (!["shared", "private", "both"].includes(scope)) throw new Error("Invalid memory scope.");
@@ -56,7 +56,7 @@ async function sourceDocuments(root, scope) {
     const document = decode(raw);
     const metadata = document.metadata ?? legacyMetadata(scope, name, document.body);
     encode(metadata, ""); // Validate synthesized legacy dates too; store the original raw bytes below.
-    if (metadata.type !== (name === "MEMORY.md" ? "long_term" : "session")) throw new Error(`Incorrect metadata type: ${name}`);
+    if (metadata.type !== documentType(name)) throw new Error(`Incorrect metadata type: ${name}`);
     if (ids.has(metadata.id)) throw new Error(`Duplicate memory ID in ${scope}: ${metadata.id}`);
     ids.add(metadata.id);
     documents.push({ name, id: metadata.id, raw });

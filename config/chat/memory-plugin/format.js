@@ -3,6 +3,9 @@ import { createHash } from "node:crypto";
 export const digest = (text) => createHash("sha256").update(text).digest("hex");
 export const oneLine = (text = "") => text.replace(/[\r\n|]+/g, " ").trim();
 export const SESSION_FILENAME = /^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
+export const TOPIC_FILENAME = /^topic-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
+export const RECORD_FILENAME = new RegExp(`${SESSION_FILENAME.source}|${TOPIC_FILENAME.source}`);
+export const documentType = (name) => name === "MEMORY.md" ? "long_term" : TOPIC_FILENAME.test(name) ? "topic" : "session";
 
 export function decode(text) {
   if (!/^(?:\uFEFF)?---\r?\n/.test(text)) return { metadata: null, body: text };
@@ -16,7 +19,11 @@ export function decode(text) {
 function validate(metadata) {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new Error("Frontmatter must be a YAML mapping.");
   if (metadata.schema_version !== 1) throw new Error("Unsupported memory schema_version (expected 1).");
-  if (!["session", "long_term"].includes(metadata.type)) throw new Error("Invalid memory type.");
+  if (!["session", "long_term", "topic"].includes(metadata.type)) throw new Error("Invalid memory type.");
+  if (metadata.type === "topic" && (typeof metadata.title !== "string" || !metadata.title.trim())) throw new Error("Missing topic title.");
+  for (const key of ["aliases", "tags"]) {
+    if (metadata[key] !== undefined && !(Array.isArray(metadata[key]) && metadata[key].every(v => typeof v === "string"))) throw new Error(`${key} must be a string array.`);
+  }
   for (const key of ["id", "topic", "summary", "date", "created_at", "updated_at"]) {
     if (typeof metadata[key] !== "string" || !metadata[key].trim()) throw new Error(`Frontmatter ${key} must be a non-empty string.`);
   }

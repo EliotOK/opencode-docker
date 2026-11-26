@@ -4,11 +4,11 @@ import { stat } from "node:fs/promises";
 import * as z from "zod/v4";
 import { ExternalMemoryStore } from "./policy.js";
 import { help, parseOptions } from "./options.js";
-import { SESSION_FILENAME } from "../memory-plugin/format.js";
+import { RECORD_FILENAME } from "../memory-plugin/format.js";
 
 const text = z.string().min(1).max(100000).refine((value) => !!value.trim(), "Must be non-empty.");
 const scope = z.enum(["shared", "private", "both"]).optional();
-const sessionName = z.string().regex(SESSION_FILENAME);
+const sessionName = z.string().regex(RECORD_FILENAME);
 const expectedRevision = z.string().regex(/^[a-f0-9]{64}$/).describe("Full document revision returned by memory_read.");
 const schemas = {
   recall: z.strictObject({ scope }),
@@ -20,10 +20,14 @@ const schemas = {
     goal: text, conclusion: text, details: text,
     decisions: z.string().max(100000).optional(), nextSteps: z.string().max(100000).optional(), preferences: z.string().max(100000).optional(),
   }),
-  update: z.strictObject({ scope, name: z.union([z.literal("MEMORY.md"), sessionName]).optional(), section: z.string().min(1).optional(), content: text, expectedRevision }),
+  topic_upsert: z.strictObject({ scope, slug: text, title: text, summary: text, content: text, expectedRevision: expectedRevision.optional(),
+    aliases: z.array(z.string()).optional(), tags: z.array(z.string()).optional() }),
+  update: z.strictObject({ scope, name: z.union([z.literal("MEMORY.md"), sessionName]).optional(), section: z.string().min(1).optional(), content: text.optional(),
+    edits: z.array(z.strictObject({ section: text, content: text })).min(1).optional(), expectedRevision }),
   delete: z.strictObject({ scope, name: sessionName, expectedRevision }),
 };
 const descriptions = {
+  topic_upsert: "Create a durable topic card or replace it after a complete read with expectedRevision.",
   recall: "Review summary/navigation, section titles and five recent records. Unsummarized bodies up to 2000 characters return in full (mode=full); longer files report missing summaries (mode=overview). Use memory_read with section for details.",
   search: "Search literal whitespace-separated terms; returns match count and up to 20 matches.",
   read: "Read a returned filename or MEMORY.md, optionally by exact section title; missing/ambiguous titles fail. Includes heading and nested sections. Pagination is section-relative; metadata/revision cover the full file. Read all selected pages before section update, or all whole-body pages before full update. INDEX.md supports only whole-body pagination.",
@@ -38,7 +42,7 @@ export function createServer(options) {
     instructions: `Memory policy: ${options.space ?? "shared"}; ${options.readOnly ? "read-only" : "writes enabled"}. External clients are not authenticated as harness agents. Respect harness memory permissions, plan/temp modes, and user recording consent. With both spaces enabled, specify one scope for every write.`,
   });
   for (const [operation, inputSchema] of Object.entries(schemas)) {
-    const writing = operation === "record" || operation === "update" || operation === "delete";
+    const writing = ["record", "topic_upsert", "update", "delete"].includes(operation);
     if (writing && options.readOnly) continue;
     server.registerTool(`memory_${operation}`, {
       description: descriptions[operation], inputSchema,

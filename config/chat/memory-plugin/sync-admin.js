@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { SESSION_FILENAME } from "./format.js";
+import { RECORD_FILENAME } from "./format.js";
 import { SyncPrototype } from "./sync-prototype.js";
 
-export const conflictName = (name) => typeof name === "string" && (name === "MEMORY.md" || SESSION_FILENAME.test(name));
+export const conflictName = (name) => typeof name === "string" && (name === "MEMORY.md" || RECORD_FILENAME.test(name));
 
 // Local CLI administration only. The caller selects one authorized space.
 export async function documentConflicts(store, scope, name, resolution) {

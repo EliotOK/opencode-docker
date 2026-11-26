@@ -10,6 +10,43 @@ import { sections } from "../config/chat/memory-plugin/sections.js";
 import { createMemoryStore } from "../config/chat/memory-plugin/backend.js";
 
 const directories = [];
+test("automatic request context uses a bounded, authorized session/agent startup snapshot", async () => {
+  const { root } = await fixture();
+  let hook, denied = false;
+  const checks = [];
+  await plugin.setup({
+    options: { root, autoRecall: true },
+    tool: { transform: async () => {} },
+    session: { hook: async (name, fn) => { expect(name).toBe("context"); hook = fn; } },
+    permission: { assert: async request => { checks.push(request); if (denied) throw Error("denied"); } },
+  });
+  const run = async (agent, sessionID = "session", system = []) => {
+    await hook({ sessionID, agent, system });
+    return system;
+  };
+  expect(await run("build", "empty")).toEqual([]);
+  expect(await readdir(root)).toEqual([]);
+  const store = createMemoryStore(root);
+  await store.record("serious", { ...input, conclusion: "shared marker" }, "s");
+  await store.record("casual", { ...input, conclusion: "private marker" }, "p");
+  const casual = await run("casual");
+  expect(casual[0].text).toContain("private marker");
+  expect(casual[0].text).toContain("shared marker");
+  expect(checks.at(-1).resources).toEqual(["shared", "private"]);
+  for (const agent of ["build", "plan", "serious"]) {
+    const [{ text }] = await run(agent);
+    expect(text).toContain("shared marker");
+    expect(text).not.toContain("private marker");
+  }
+  const count = checks.length;
+  for (const agent of ["temp", "general", "explore", undefined]) expect(await run(agent)).toEqual([]);
+  expect(checks.length).toBe(count);
+  await store.record("serious", { ...input, conclusion: "later marker" }, "s2");
+  expect(await run("casual", "session", [...casual])).toEqual(casual);
+  expect((await run("casual", "new"))[0].text).toContain("later marker");
+  denied = true;
+  expect(await run("casual")).toEqual([]);
+});
 test("section updates preserve surrounding bytes, metadata and reject unsafe replacements", async () => {
   const { root, store } = await fixture();
   const body = "# Memory\nintro\n\n## First\nold\n### Child\nnested\n\n## Last\nkeep exactly\n";
@@ -443,11 +480,14 @@ test("plugin uses execution context identity and honors host permission failures
       if (denied) throw new Error("permission denied");
     } },
   });
-  expect(tools.size).toBe(6);
+  expect(tools.size).toBe(7);
   expect(tools.get("read").input.properties.section.type).toBe("string");
   expect(tools.get("delete").input.required).toEqual(["name", "expectedRevision"]);
   expect(tools.get("delete").input.additionalProperties).toBe(false);
   const context = { agent: "casual", sessionID: "session", messageID: "message", id: "call" };
+  const card = { slug: "test", title: "Kit", summary: "Checklist", content: "# Kit" };
+  await expect(tools.get("topic_upsert").execute(card, { ...context, agent: "plan" })).rejects.toThrow("read-only");
+  await expect(tools.get("topic_upsert").execute({ ...card, scope: "shared" }, context)).rejects.toThrow("share=true");
   const output = await tools.get("record").execute({ ...input, agent: "serious" }, context);
   expect(JSON.parse(output.content).scope).toBe("private");
   expect(assertions[0].agent).toBe("casual");

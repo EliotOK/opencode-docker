@@ -106,7 +106,7 @@ def test_chat_memory_plugin_loads_with_real_opencode(tmp_path):
 
             tools = json.loads(catalog.read_text())
             assert {tool["id"] for tool in tools} == {
-                "memory_recall", "memory_search", "memory_read", "memory_record", "memory_update", "memory_delete",
+                "memory_recall", "memory_search", "memory_read", "memory_record", "memory_topic_upsert", "memory_update", "memory_delete",
             }
             assert all("agent" not in tool["input"]["properties"] for tool in tools)
             for name, effect in (("serious", "allow"), ("casual", "allow"), ("temp", "deny")):
@@ -121,7 +121,7 @@ def test_chat_memory_plugin_loads_with_real_opencode(tmp_path):
                 agent = get(f"/api/agent/{name}")["data"]
                 if name in ("build", "plan"):
                     assert not agent.get("system"), "Keep the provider's built-in coding prompt"
-                for action in ("memory_recall", "memory_search", "memory_read", "memory_record", "memory_update", "memory_delete"):
+                for action in ("memory_recall", "memory_search", "memory_read", "memory_record", "memory_topic_upsert", "memory_update", "memory_delete"):
                     for resource in ("shared", "private", "both"):
                         matching = [rule for rule in agent["permissions"]
                                     if fnmatchcase(action, rule["action"])

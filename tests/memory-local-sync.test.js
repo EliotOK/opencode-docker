@@ -64,6 +64,51 @@ function onDB(root, fn) {
   try { return fn(db); } finally { db.close(); }
 }
 
+test("durable card batches roll back together and merge across the local relay", async () => {
+  const { first, second, other, cwd, setup, ok, fail, status, local, read } = await fixture();
+  setup();
+  const card = { slug: "kit", title: "Kit", summary: "Checklist", aliases: ["清单"], tags: ["travel"],
+    content: `${twoSections}## Third\ninitial\n` };
+  const upsert = ["topic-upsert", "--input=-"], update = ["update", "--input=-"];
+  const { name, revision, id } = ok(upsert, card);
+  fail(upsert, "revision mismatch", 1, card);
+  const saved = ok(upsert, { ...card, summary: "Packing list", expectedRevision: revision });
+  expect(saved.id).toBe(id);
+  expect(ok(["recall"]).spaces[0].topics).toMatchObject([{ name, summary: "Packing list", aliases: ["清单"] }]);
+  expect(JSON.stringify(ok(["hook-agy-session-start"]))).toContain(name);
+  expect(ok(["read", name, "--section=Third"]).results[0].text).toContain("initial");
+  local("sync-push"); local("sync-pull", second);
+  const edit = (section, text) => ({ section, content: `## ${section}\n${text}` });
+  const batch = { name, expectedRevision: saved.revision, edits: [edit("Left", "l"), edit("Right", "r")] };
+  for (const [input, error] of [
+    [{ ...batch, expectedRevision: revision }, "changed"],
+    [{ ...batch, edits: [...batch.edits, edit("Memory", "overlap")] }, "Overlapping"],
+    [{ ...batch, edits: [...batch.edits, edit("Absent", "missing")] }, "Missing"],
+    [{ ...batch, edits: [{ section: "Left", content: "# Invalid" }, batch.edits[1]] }, "heading"],
+  ]) {
+    fail(update, error, 1, input);
+    expect(status(first).pending).toBe(0);
+    expect(read(first, name).revision).toBe(saved.revision);
+  }
+  const result = ok(update, batch);
+  expect(result.revision).toBe(read(first, name).revision);
+  expect(status(first).pending).toBe(2);
+  ok([...update, "--root", second], { name, expectedRevision: saved.revision, ...edit("Third", "remote") });
+  for (const root of [first, second]) local("sync-push", root);
+  for (const root of [first, second]) local("sync-pull", root);
+  expect(read(first, name)).toEqual(read(second, name));
+  expect(status(first).conflicts).toEqual([]);
+  const merged = read(first, name);
+  for (const value of ["## Left\nl", "## Right\nr", "## Third\nremote"]) expect(merged.text).toContain(value);
+  const destination = path.join(cwd, "export"), restored = await other("import");
+  ok(["export", "--destination", destination]);
+  ok(["import", "--root", restored, "--source", destination]);
+  expect(read(restored, name)).toEqual(merged);
+  ok(["delete", "--input=-"], { name, expectedRevision: merged.revision });
+  expect(ok(["recall"]).spaces[0].topics).toEqual([]);
+  fail(upsert, "deleted", 1, card);
+});
+
 test("CLI snapshots WAL-visible v2 history, pending dependencies and tombstones", async () => {
   const { first, second, relay, local, ok, status, read, edit, upgraded } = await fixture();
   const { spaceId } = upgraded();
