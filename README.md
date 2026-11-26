@@ -1115,3 +1115,9 @@ its visibility to **Public** in the
 To upgrade or roll back, select the desired published tag with `--image` or
 `OPENCODE_IMAGE`; downstream extension builds select their base with
 `RUNTIME_IMAGE`. Rebuild extension images when changing the base runtime.
+
+## 本地记忆浏览器
+
+在仓库目录运行 `./memory-web.sh`，打开 **http://127.0.0.1:14097/**。使用现有聊天容器时，可以在宿主机运行 `docker compose exec opencode ./memory-web.sh`（当前 Compose 使用 host 网络）；按 Ctrl+C 停止。首次启动在独立的 `memory-web/` 包内用 Bun 按锁文件安装依赖，由 Vite 构建 Vue 阅读器。后续启动复用本地产物；锁文件或前端源码变动时自动更新。无需重建镜像，浏览器也无需访问 CDN。
+
+页面按日期列出可见记录，可按长期记忆、主题卡或会话筛选，搜索标题、摘要、正文、别名和标签，并通过章节目录阅读长文。刷新即可读取最新版本。服务只读，只监听本机回环地址，默认只展示共享库；需要单独查看私有库时显式运行 `./memory-web.sh --space private --port 14101`。`--root /absolute/path` 或 `MEMORY_ROOT` 指定其他工作区，默认是脚本所在仓库。

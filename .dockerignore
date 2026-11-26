@@ -17,6 +17,7 @@ __pycache__/
 projects/
 .opencode/
 **/node_modules/
+/memory-web/
 **/.venv/
 config/opencode/package.json
 config/opencode/package-lock.json
