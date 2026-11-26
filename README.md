@@ -8,6 +8,7 @@ conversation and memory styles.
 - [Quick start](#quick-start)
 - [Everyday settings](#everyday-settings)
 - [Chat agents and memory](#chat-agents-and-memory)
+- [Local memory browser](#local-memory-browser): browse and search memory at `127.0.0.1:14097`
 - [Workspace, mounts, and data](#workspace-mounts-and-data)
 - [Developer guide](#developer-guide): build, extend, test, and publish the runtime
 
@@ -256,16 +257,22 @@ The reusable runtime provides neutral development defaults.
 
 The chat profile includes a local, dependency-free OpenCode V2 plugin at
 [`config/chat/memory-plugin/`](config/chat/memory-plugin/). It stores Markdown
-documents and their YAML metadata in SQLite and provides six tools:
+documents and their YAML metadata in SQLite and provides seven tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `memory_recall` | Read summary/navigation, available section titles, and five recent index entries |
+| `memory_recall` | Read summary/navigation, section titles, five recent session entries, and the topic-card directory |
 | `memory_search` | Find matching records with short snippets |
 | `memory_read` | Read a record or memory file, optionally selecting an exact heading title with `section` |
 | `memory_record` | Save a topic record and update its index together |
-| `memory_update` | Edit long-term memory or an existing session record with a revision check |
-| `memory_delete` | Delete an existing session record with a revision check (SQLite v2 only) |
+| `memory_topic_upsert` | Create a durable reference card (`topic-<slug>.md`) or replace it using its current revision |
+| `memory_update` | Edit a document body, one section, or several disjoint sections atomically with one revision check |
+| `memory_delete` | Delete an existing session record or topic card with a revision check (SQLite v2 only) |
+
+The chat profile enables `autoRecall`: the first model request for an eligible
+session and agent receives a read-only startup snapshot. Later requests reuse it
+after checking recall permission again. Use `memory_read` for current content
+and revisions or `memory_recall` for a fresh overview. `temp` receives no snapshot.
 
 The host supplies the current agent identity. `serious` and `build` use shared memory;
 `casual` can read both spaces and writes privately by default. Explicit shared
@@ -298,6 +305,32 @@ Other shell-capable harnesses can use the [standalone memory CLI](#using-memory-
 
 Agent-level tool restrictions organize memory access; ordinary filesystem
 access remains controlled separately by OpenCode permissions and mounts.
+
+### Local Memory Browser
+
+Run the reader from the checkout, or use Bun in the running chat container:
+
+```bash
+./memory-web.sh
+# Alternatively, from the Docker host:
+docker compose exec -u "$(id -u):$(id -g)" opencode ./memory-web.sh
+```
+
+Open **<http://127.0.0.1:14097/>** on the host. The reader listens on loopback
+and opens the shared space read-only by default. Browse the timeline, filter by
+document type, or search titles, summaries, text, aliases, and tags. Refresh to
+load new records. Press Ctrl+C in the launch terminal to stop the reader.
+
+```bash
+./memory-web.sh --space both --port 14101   # Combined timeline; each entry shows its space
+./memory-web.sh --space private             # Private space only
+./memory-web.sh --root /absolute/workspace  # Default: MEMORY_ROOT or this checkout
+./memory-web.sh --help                      # Also -h; no install, build, or server startup
+```
+
+The [reader](memory-web/) installs its locked Vue and Markdown dependencies on
+first use and builds with Vite. Later launches reuse the local assets until the
+dependencies or sources change. No image rebuild or browser CDN is required.
 
 ## Workspace, Mounts, and Data
 
@@ -590,7 +623,9 @@ updated_at: "2026-11-14T13:00:00.000Z"
 Discussion, decisions, and follow-up remain ordinary Markdown.
 ```
 
-`type` is `session` for records or `long_term` for `MEMORY.md`. The fields shown
+`type` is `session` for dated records, `long_term` for `MEMORY.md`, or `topic`
+for `topic-<slug>.md`. Topic cards also require a `title` and may carry
+`aliases` and `tags` as string arrays. The fields shown
 are required; optional `preferences` contributes to the generated index. Other
 custom metadata is preserved during updates. Quote dates and
 timestamps as strings, and preserve `id` when editing or moving a record.
@@ -726,7 +761,7 @@ commands, never agent or MCP tools. Caller permissions and recording consent
 still apply. Stop source Markdown writers/editors during import; import reads a
 snapshot into memory and leaves all source files untouched. Back up sources separately.
 It accepts shared `.sessions/MEMORY.md` or legacy root `MEMORY.md`, dated records
-in `.sessions/`, and private documents in `.sessions/casual/`. Dual shared paths
+and `topic-<slug>.md` cards in `.sessions/`, and private documents in `.sessions/casual/`. Dual shared paths
 are rejected even if identical or empty. INDEX is derived; old INDEX files and
 `.backups/` contents are excluded. Unexpected filenames, selected symlinks,
 duplicate IDs, invalid metadata/UTF-8, and differing destination documents fail.
@@ -878,9 +913,15 @@ unique request ID per record and reuse it on retries; the store finds an existin
 record even after a filename/date change. Without `--request-id`, the CLI
 generates one and returns it as `requestId`. JSON cannot override the space.
 
+For a reusable reference such as a checklist, run `"$MEMORY_CLI" topic-upsert
+--input card.json` with `slug`, `title`, `summary`, and Markdown `content`.
+Omit `expectedRevision` to create a card. To replace one, read the entire card
+first and pass its revision. Update all devices and relay runners to code that
+recognizes topic filenames before syncing cards; no schema migration is needed.
+
 For whole-file updates, read the entire target body first, merge changes, and submit
 this JSON. Omit `name` for `MEMORY.md`; include it to select an existing session
-record. Editing works in SQLite v1 and v2:
+record or topic card. Editing works in SQLite v1 and v2:
 
 ```json
 {
@@ -909,11 +950,14 @@ The exact title must identify one existing section. Keep its heading title and
 level; only lower-level nested headings may follow it, and code fences must be
 closed. All content outside the selected section stays byte-for-byte unchanged.
 The full-file revision still detects edits elsewhere; reread and merge on conflict.
-Metadata and stable ID are preserved. Update affected summary/navigation sections
-separately using the latest revision so the overview stays consistent. Whole-file
+Metadata and stable ID are preserved. To change several sections together, read
+each at the same revision and pass `edits: [{section, content}, ...]` instead
+of top-level `section` and `content`. The sections must be disjoint: for example,
+edit a summary and a sibling checklist together, but not a parent and its child.
+If any edit fails, the entire batch rolls back. Whole-file
 updates remain available for renaming headings or restructuring several topics.
 
-To delete an existing session record, read it to get the current revision and
+To delete an existing session record or topic card, read it to get the current revision and
 run `"$MEMORY_CLI" delete --input delete.json`. The JSON contains `name` and
 `expectedRevision`; choose the same `--space` used to read the record. Only
 upgraded SQLite v2 spaces support deletion. `MEMORY.md` and `INDEX.md` are protected.
@@ -993,7 +1037,7 @@ against the client-selected working directory. `--root=DIR` and `--space=VALUE`
 also work. Unknown flags and positional arguments fail with exit 2.
 
 Tools are `memory_recall`, `memory_search`, `memory_read`, `memory_record`,
-`memory_update`, and `memory_delete`. Arguments use the CLI's JSON field names
+`memory_topic_upsert`, `memory_update`, and `memory_delete`. Arguments use the CLI's JSON field names
 plus optional `scope`.
 `memory_record` **requires `requestId`**: choose a unique, non-secret ID before
 the first call and reuse it with identical content on retries, including lost
@@ -1008,12 +1052,12 @@ sections; INDEX.md supports only whole-body pagination. The CLI equivalent is
 `memory.sh read MEMORY.md --section "速览摘要" --offset 0 --limit 2000`.
 For whole-file `memory_update`, omit `section` and read every whole-body page; send the complete merged body as
 `content` and its `expectedRevision`. Omit `name` for `MEMORY.md` or give an
-existing session filename. If a revision changes during paging or update, read
+existing session or topic filename. If a revision changes during paging or update, read
 again and merge. With the user's explicit authorization, `memory_delete` takes
-an existing session filename and current `expectedRevision` in a v2 space.
+an existing session or topic filename and current `expectedRevision` in a v2 space.
 Search takes `query` and optional `limit` (1–20),
 returning total matches and a bounded result list. Recall returns five recent
-entries per space plus summary/navigation only, with section title/level
+session entries per space, a separate topic-card directory, and a long-term memory overview with section title/level
 descriptors for targeted loading. Recognized summary titles are `速览摘要`, `摘要`,
 `Summary`, and `Quick summary`; navigation titles are `内部导航与按需提取索引`,
 `内部索引`, `Navigation`, and `Index` (exact, case-sensitive). Missing summaries
@@ -1052,6 +1096,9 @@ uv run --no-project --with pytest pytest tests -q
 bun test tests/memory-plugin.test.js tests/memory-cli.test.js tests/memory-sqlite.test.js tests/memory-transfer.test.js tests/memory-sync.test.js tests/memory-local-sync.test.js
 bun install --cwd config/chat/memory-mcp --frozen-lockfile
 bun test ./config/chat/memory-mcp/server.test.js
+bun install --cwd memory-web --frozen-lockfile
+bun test tests/memory-web.test.js ./memory-web/reader.test.js
+sh -n memory-web.sh
 sh -n start.sh
 sh -n memory.sh
 sh -n memory-mcp.sh
@@ -1115,11 +1162,3 @@ its visibility to **Public** in the
 To upgrade or roll back, select the desired published tag with `--image` or
 `OPENCODE_IMAGE`; downstream extension builds select their base with
 `RUNTIME_IMAGE`. Rebuild extension images when changing the base runtime.
-
-## 本地记忆浏览器
-
-在仓库目录运行 `./memory-web.sh`，打开 **http://127.0.0.1:14097/**。使用现有聊天容器时，可以在宿主机运行 `docker compose exec opencode ./memory-web.sh`（当前 Compose 使用 host 网络）；按 Ctrl+C 停止。首次启动在独立的 `memory-web/` 包内用 Bun 按锁文件安装依赖，由 Vite 构建 Vue 阅读器。后续启动复用本地产物；锁文件或前端源码变动时自动更新。无需重建镜像，浏览器也无需访问 CDN。
-
-页面按日期列出可见记录，可按长期记忆、主题卡或会话筛选，搜索标题、摘要、正文、别名和标签，并通过章节目录阅读长文。刷新即可读取最新版本。服务只读，只监听本机回环地址，默认只展示共享库；需要单独查看私有库时显式运行 `./memory-web.sh --space private --port 14101`。`--root /absolute/path` 或 `MEMORY_ROOT` 指定其他工作区，默认是脚本所在仓库。
-
-用 `./memory-web.sh --space both --port 14101` 可在同一时间线浏览、搜索两个空间，每篇文档标明来源。`./memory-web.sh -h` 或 `--help` 显示完整参数，无需安装依赖。
