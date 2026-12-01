@@ -22,14 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_chat_memory_plugin_loads_with_real_opencode(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    profile = tmp_path / "profile"
-    shutil.copytree(ROOT / "config/chat", profile)
-    config = profile / "opencode.jsonc"
-    config.write_text(config.read_text().replace("/home/bun/workspace", str(workspace)))
     home = tmp_path / "home"
     env = {
         key: value for key, value in os.environ.items()
-        if not key.startswith(("OPENCODE", "XDG_"))
+        if not key.startswith(("OPENCODE", "XDG_", "MEMORY_"))
     }
     # The launcher needs the pin even though this test isolates its environment.
     version = subprocess.check_output(
@@ -44,8 +40,10 @@ def test_chat_memory_plugin_loads_with_real_opencode(tmp_path):
         XDG_STATE_HOME=str(home / ".local/state"),
         OPENCODE_UID=str(os.getuid()), OPENCODE_GID=str(os.getgid()),
         OPENCODE_CONFIG_INPUT=str(ROOT / "config/opencode"),
-        OPENCODE_PROFILE_INPUT=str(profile),
+        OPENCODE_PROFILE_INPUT=str(ROOT / "config/chat"),
         OPENCODE_AUTH_INPUT=str(tmp_path / "no-auth"),
+        MEMORY_ROOT=str(workspace),
+        MEMORY_BACKEND="sqlite",
         CARGO_HOME=str(home / ".cargo"),
         OPENCODE_VERSION=version,
         OPENCODE_SERVER_USERNAME="opencode", OPENCODE_SERVER_PASSWORD="isolated-test-password",
@@ -56,7 +54,7 @@ def test_chat_memory_plugin_loads_with_real_opencode(tmp_path):
     probe.mkdir()
     (probe / "index.js").write_text(
         'import { writeFile } from "node:fs/promises";\n'
-        f'import {{ decode, encode }} from {json.dumps((profile / "memory-plugin/format.js").as_uri())};\n'
+        f'import {{ decode, encode }} from {json.dumps((ROOT / "config/chat/memory-plugin/format.js").as_uri())};\n'
         'export default { id: "memory-catalog-probe", async setup(ctx) {\n'
         ' const doc = {schema_version:1,id:"test",type:"session",date:"2000-01-01",topic:"test",summary:"中文: YAML",created_at:"2000-01-01T00:00:00Z",updated_at:"2000-01-01T00:00:00Z"};\n'
         ' if (decode(encode(doc,"body")).metadata.summary !== doc.summary) throw new Error("Native YAML unavailable");\n'

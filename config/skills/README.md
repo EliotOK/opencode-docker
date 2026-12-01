@@ -12,5 +12,5 @@ Each skill lives in its own folder with a `SKILL.md` file:
 config/skills/<skill-name>/SKILL.md
 ```
 
-The neutral `config/opencode/opencode.jsonc` registers `/opt/claude-skills` via
-`skills.paths`.
+The neutral `config/opencode/opencode.jsonc` registers `/opt/claude-skills` in
+its `skills` array.

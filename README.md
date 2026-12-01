@@ -58,11 +58,6 @@ release. To start offline with an already-cached image and exact OpenCode CLI ve
 ./start.sh --no-pull
 ```
 
-> **Migration:** `latest` has not yet been published. This checkout cannot create
-> the registry tag; a successful stable release publish is required first.
-> Until then, use `./start.sh --image ghcr.io/hoshinokoji/opencode-runtime:0.2.4`
-> (add `--no-pull` if cached/offline), or `./start.sh --build` for the slim runtime.
-
 ## Everyday Settings
 
 ### Launcher Options
@@ -150,7 +145,7 @@ docker compose restart opencode
 
 ### OpenCode Version and Upgrades
 
-`OPENCODE_VERSION` selects an exact stable V2 release (currently `2.3.2`).
+`OPENCODE_VERSION` selects an exact stable V2 release (currently `2.4.3`).
 The first `opencode` invocation installs that version using the official Bun
 package and its platform-selecting postinstall script. Installs live in the
 `opencode-data` volume under `$XDG_DATA_HOME/opencode/runtime/v1/`, keyed by
@@ -161,7 +156,7 @@ configured plugins/providers may still use the network.
 Upgrade without rebuilding the runtime image:
 
 ```bash
-OPENCODE_VERSION=2.3.2 ./start.sh --no-pull
+OPENCODE_VERSION=2.4.3 ./start.sh --no-pull
 # Or set OPENCODE_VERSION in .env, then:
 docker compose up -d --pull never
 ```
@@ -295,10 +290,12 @@ be paged. Writes use SQLite transactions; stale revisions are rejected. New
 record names include a UTC date and a stable tool-call suffix.
 
 Restart the container once after updating the chat profile to copy the plugin
-into its writable configuration mirror. Its configured memory root is
-`/home/bun/workspace`; adjust the plugin's `options.root` in
-`config/chat/opencode.jsonc` for another workspace layout. The plugin is loaded
-only through the chat profile, and the agents retain a scoped SQLite CLI fallback.
+into its writable configuration mirror. The plugin resolves its memory root from
+`MEMORY_ROOT` (set to `/home/bun/workspace` in this workspace's `compose.yaml`);
+downstream projects can mount their memory directory at any container path and
+set `MEMORY_ROOT` accordingly (or pin `options.root` in a custom profile). The
+plugin is loaded only through the chat profile, and the agents retain a scoped
+SQLite CLI fallback.
 See [Memory format and migration](#memory-format-and-migration) for the file
 schema, migration command, and backups.
 Other shell-capable harnesses can use the [standalone memory CLI](#using-memory-from-other-harnesses).
@@ -435,7 +432,7 @@ and publishing. Explicit environment overrides win; there is no implicit
 | --- | --- |
 | Bun | `1.4.4` |
 | uv | `0.13.8` |
-| OpenCode | `2.3.2` |
+| OpenCode | `2.4.3` |
 
 For example, to build with a different pinned Bun version:
 
@@ -534,10 +531,20 @@ Declare the named volumes and bind sources in the consuming project.
 
 The fragment centralizes UID/GID handling, Git identity, proxies, and writable
 state. It reads `OPENCODE_IMAGE`, `OPENCODE_UID`, `OPENCODE_GID`,
-`OPENCODE_WORKING_DIR`, and `OPENCODE_PORT` from the environment. Set
-`OPENCODE_HOME` in the host environment or project `.env` before Compose
-interpolation so environment and volume targets agree. This example uses bridge
-networking; the personal chat workspace chooses host networking.
+`OPENCODE_WORKING_DIR`, `OPENCODE_PORT`, `MEMORY_ROOT`, and `MEMORY_BACKEND`
+from the environment. Set `OPENCODE_HOME` in the host environment or project
+`.env` before Compose interpolation so environment and volume targets agree.
+This example uses bridge networking; the personal chat workspace chooses host
+networking.
+
+To enable the shared workspace-memory plugin in a downstream project, mount
+`${OPENCODE_DOCKER_ROOT}/config/chat` read-only at `/opt/opencode-profile-source`,
+set `OPENCODE_PROFILE_INPUT=/opt/opencode-profile-source`, mount a writable
+SQLite memory root directory at any container path (for example
+`/opt/workspace-memory`) with `MEMORY_ROOT=/opt/workspace-memory`, and optionally
+set `"default_agent": "build"` in the project's `opencode.json` so coding
+sessions keep `build` as the default agent while `plan` stays read-only on
+shared memory.
 
 ### Adding Project Toolchains
 

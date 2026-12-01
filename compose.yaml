@@ -23,6 +23,8 @@ services:
       OPENCODE_PORT: "${OPENCODE_PORT:-14096}"
       OPENCODE_PROFILE_INPUT: /opt/opencode-profile-source
       OPENCODE_CONFIG: ${OPENCODE_HOME:-/home/bun}/.config/opencode/.runtime-profile/opencode.jsonc
+      MEMORY_ROOT: "${MEMORY_ROOT:-/home/bun/workspace}"
+      MEMORY_BACKEND: "${MEMORY_BACKEND:-sqlite}"
     command:
       - opencode
       - serve

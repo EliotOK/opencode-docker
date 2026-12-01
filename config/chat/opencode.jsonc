@@ -6,7 +6,10 @@
   "plugins": [
     {
       "package": "./memory-plugin",
-      "options": { "root": "/home/bun/workspace", "autoRecall": true }
+      // Memory root defaults to MEMORY_ROOT (set by Compose) so downstream
+      // projects can mount their memory directory at any container path;
+      // pass "root": "/absolute/path" here only to pin a fixed path.
+      "options": { "autoRecall": true }
     }
   ],
   // Keep the built-in coding prompts; workspace memory procedures live in AGENTS.md.

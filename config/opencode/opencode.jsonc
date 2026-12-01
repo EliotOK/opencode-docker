@@ -4,7 +4,7 @@
   // This file must not select a chat agent or restrict tools; chat behavior
   // lives in config/chat/ and is loaded only by the personal chat workspace.
   "autoupdate": false,
-  "skills": {
-    "paths": ["/opt/claude-skills"]
-  }
+  "skills": [
+    "/opt/claude-skills"
+  ]
 }

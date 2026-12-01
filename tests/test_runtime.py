@@ -111,6 +111,7 @@ def test_chat_profile_keeps_the_shared_global_preferences(tmp_path):
     assert (mirror / "agents/serious.md").is_file()
     assert (mirror / ".runtime-profile/memory-plugin/index.js").is_file()
     assert (mirror / ".runtime-profile/memory-plugin/store.js").is_file()
+    assert not (mirror / ".runtime-profile/memory-mcp").exists()
 
     run_entrypoint(home, source, "true")
     assert not (mirror / "agents/serious.md").exists()
@@ -221,8 +222,12 @@ def test_launcher_keeps_overrides_versions_and_paths_with_spaces(
         assert calls == [prefix + ["up", "-d", "--pull", "always"]]
         assert not bake_log.exists()
     assert not list(temporary.iterdir())
+    default_opencode = subprocess.check_output(
+        ["sh", "-c", '. "$1"; printf "%s" "$OPENCODE_VERSION"', "versions", str(ROOT / "versions.env")],
+        text=True,
+    )
     assert versions_log.read_text().splitlines() == [
-        "9.8.7", opencode_override or "2.3.2", str(workspace / "config" / "opencode")
+        "9.8.7", opencode_override or default_opencode, str(workspace / "config" / "opencode")
     ]
 
 

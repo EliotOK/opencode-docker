@@ -124,6 +124,9 @@ sync_profile() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         base=${entry##*/}
         skip_source "$base" && continue
+        # Host-only external MCP bridge (may hold host node_modules); containers
+        # load the dependency-free memory-plugin directly.
+        [ "$base" = "memory-mcp" ] && continue
         cp -R --no-preserve=ownership "$entry" "$profile_dir/"
     done
     if [ -d "$profile_dir/agents" ]; then
