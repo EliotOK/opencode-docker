@@ -25,12 +25,96 @@ services:
       OPENCODE_CONFIG: ${OPENCODE_HOME:-/home/bun}/.config/opencode/.runtime-profile/opencode.jsonc
       MEMORY_ROOT: "${MEMORY_ROOT:-/home/bun/workspace}"
       MEMORY_BACKEND: "${MEMORY_BACKEND:-sqlite}"
+      OPENCODE_AGY_MEMORY_SPACE: "${OPENCODE_AGY_MEMORY_SPACE:-both}"
+      PATH: "${OPENCODE_HOME:-/home/bun}/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     command:
-      - opencode
-      - serve
-      - --hostname
+      - sh
+      - -eu
+      - -c
+      - |
+        if [ "$${OPENCODE_INSTALL_AGY:-1}" = "1" ] || [ "$${OPENCODE_INSTALL_AGY:-1}" = "true" ]; then
+          agy_root="$${XDG_DATA_HOME:-$$HOME/.local/share}/opencode/agy"
+          agy_bin="$$agy_root/bin"
+          agy_gemini="$$agy_root/gemini"
+          mkdir -p "$$agy_bin" "$$agy_gemini" "$$HOME/.local/bin"
+          if [ ! -e "$$HOME/.gemini" ] && [ ! -L "$$HOME/.gemini" ]; then
+            ln -s "$$agy_gemini" "$$HOME/.gemini"
+          fi
+          agy_skills_src="$${OPENCODE_AGY_SKILLS_DIR:-/opt/agy-skills}"
+          if [ -d "$$agy_skills_src" ]; then
+            mkdir -p "$$HOME/.gemini/config/skills"
+            for skill in "$$agy_skills_src"/*; do
+              [ -d "$$skill" ] || continue
+              ln -sfn "$$skill" "$$HOME/.gemini/config/skills/$${skill##*/}"
+            done
+          fi
+          agy_mem_space="$${OPENCODE_AGY_MEMORY_SPACE:-both}"
+          agy_profile_src="$${OPENCODE_PROFILE_INPUT:-/opt/opencode-profile-source}"
+          if [ -n "$${MEMORY_ROOT:-}" ] && [ "$$agy_mem_space" != "none" ] && command -v bun >/dev/null 2>&1; then
+            mkdir -p "$$HOME/.gemini/config"
+            bun -e '
+              const fs = require("fs");
+              const path = require("path");
+              const [cfgDir, profileSrc, memRoot, space] = process.argv.slice(1);
+              const readJson = (p) => {
+                try { const v = JSON.parse(fs.readFileSync(p, "utf8")); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; }
+                catch { return {}; }
+              };
+              const mcpServer = path.join(profileSrc, "memory-mcp", "server.js");
+              const mcpDep = path.join(profileSrc, "memory-mcp", "node_modules", "@modelcontextprotocol", "server");
+              if (fs.existsSync(mcpServer) && fs.existsSync(mcpDep)) {
+                const mcpPath = path.join(cfgDir, "mcp_config.json");
+                const cfg = readJson(mcpPath);
+                if (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers)) cfg.mcpServers = {};
+                cfg.mcpServers["workspace-memory"] = {
+                  command: "bun",
+                  args: ["--no-install", mcpServer, "--space", space],
+                  env: { MEMORY_ROOT: memRoot },
+                };
+                fs.writeFileSync(mcpPath, JSON.stringify(cfg, null, 2) + "\n");
+              }
+              const cliJs = path.join(profileSrc, "memory-plugin", "cli.js");
+              if (fs.existsSync(cliJs)) {
+                const sq = String.fromCharCode(39);
+                const q = (s) => sq + String(s).split(sq).join(sq + "\\" + sq + sq) + sq;
+                const hooksPath = path.join(cfgDir, "hooks.json");
+                const hooks = readJson(hooksPath);
+                hooks["workspace-memory-boot"] = {
+                  enabled: true,
+                  SessionStart: [{
+                    type: "command",
+                    command: "bun " + q(cliJs) + " hook-agy-session-start --root " + q(memRoot) + " --space " + q(space),
+                    timeout: 5,
+                  }],
+                };
+                fs.writeFileSync(hooksPath, JSON.stringify(hooks, null, 2) + "\n");
+              }
+            ' "$$HOME/.gemini/config" "$$agy_profile_src" "$$MEMORY_ROOT" "$$agy_mem_space" \
+              || echo "opencode-runtime: warning: failed to sync agy memory config; continuing" >&2
+          fi
+          if [ ! -x "$$agy_bin/agy" ]; then
+            echo "opencode-runtime: installing agy into $$agy_bin" >&2
+            if installer=$$(curl -fsSL "$${OPENCODE_AGY_INSTALL_URL:-https://antigravity.google/cli/install.sh}"); then
+              printf '%s\n' "$$installer" | bash -s -- --dir "$$agy_bin" \
+                || echo "opencode-runtime: warning: agy installation failed; continuing without agy" >&2
+            else
+              echo "opencode-runtime: warning: failed to download agy installer; continuing without agy" >&2
+            fi
+          fi
+          if [ -x "$$agy_bin/agy" ]; then
+            ln -sf "$$agy_bin/agy" "$$HOME/.local/bin/agy"
+          fi
+          for rc in "$$HOME/.bashrc" "$$HOME/.profile"; do
+            if [ ! -f "$$rc" ] || ! grep -Fq '.local/bin' "$$rc"; then
+              printf '\nexport PATH="$$HOME/.local/bin:$$PATH"\n' >> "$$rc"
+            fi
+          done
+          mkdir -p "$$HOME/.config/fish/conf.d"
+          printf 'fish_add_path -g "%s/.local/bin"\n' "$$HOME" > "$$HOME/.config/fish/conf.d/agy.fish"
+        fi
+        exec opencode serve --hostname "$$1" --port "$$2"
+      - opencode-start
       - ${OPENCODE_BIND_ADDRESS:-0.0.0.0}
-      - --port
       - ${OPENCODE_PORT:-14096}
     volumes:
       - type: bind
@@ -55,6 +139,14 @@ services:
       - type: bind
         source: ${OPENCODE_SKILLS_SOURCE:-./config/skills}
         target: /opt/claude-skills
+        read_only: true
+        bind:
+          create_host_path: false
+      # Skills scoped to in-container Antigravity CLI (`agy`) so OpenCode does
+      # not load self-referential dispatch skills from /opt/claude-skills.
+      - type: bind
+        source: ${OPENCODE_AGY_SKILLS_SOURCE:-./config/agy/skills}
+        target: /opt/agy-skills
         read_only: true
         bind:
           create_host_path: false

@@ -387,3 +387,327 @@ def test_launcher_accepts_explicit_empty_proxy_values(launcher_workspace):
     settings = dict(line.split("=", 1) for line in Path(f"{versions_log}.env").read_text().splitlines())
     assert settings["OPENCODE_HTTP_PROXY"] == ""
     assert settings["NO_PROXY"] == ""
+
+
+def extract_compose_start_script(compose_name):
+    lines = (ROOT / compose_name).read_text().splitlines()
+    start = lines.index("      - |") + 1
+    body = []
+    for line in lines[start:]:
+        if line.startswith("        "):
+            body.append(line[8:])
+        elif line == "":
+            body.append("")
+        else:
+            break
+    # Emulate Docker Compose's $$ -> $ unescaping before container execution.
+    return "\n".join(body).replace("$$", "$")
+
+
+def build_agy_startup_stubs(tmp_path, curl_fail=False):
+    tools = tmp_path / "stub-bin"
+    tools.mkdir()
+    curl_log = tmp_path / "curl.log"
+    opencode_log = tmp_path / "opencode.log"
+
+    curl = tools / "curl"
+    if curl_fail:
+        curl.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+            'exit 22\n'
+        )
+    else:
+        curl.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+            'cat <<\'SCRIPT\'\n'
+            '#!/bin/bash\n'
+            'set -euo pipefail\n'
+            'dir="$HOME/.local/bin"\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -d|--dir) dir="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'mkdir -p "$dir"\n'
+            'printf "#!/bin/sh\\necho agy-stub\\n" > "$dir/agy"\n'
+            'chmod 755 "$dir/agy"\n'
+            'SCRIPT\n'
+        )
+    curl.chmod(0o755)
+
+    opencode = tools / "opencode"
+    opencode.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$*" > "$OPENCODE_LOG"\n'
+    )
+    opencode.chmod(0o755)
+    return tools, curl_log, opencode_log
+
+
+@pytest.mark.parametrize("compose_name", ["compose.runtime.yaml", "compose.yaml"])
+def test_compose_startup_installs_persists_and_reuses_agy(tmp_path, compose_name):
+    script = extract_compose_start_script(compose_name)
+    tools, curl_log, opencode_log = build_agy_startup_stubs(tmp_path)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    agy_skills = tmp_path / "agy-skills"
+    (agy_skills / "opencode-subagent").mkdir(parents=True)
+    (agy_skills / "opencode-subagent" / "SKILL.md").write_text("---\nname: opencode-subagent\n---\n")
+    (agy_skills / "README.md").write_text("not a skill dir\n")
+    home.mkdir()
+    data.mkdir()
+
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(data),
+        OPENCODE_INSTALL_AGY="1",
+        OPENCODE_AGY_INSTALL_URL="https://example.invalid/agy/install.sh",
+        OPENCODE_AGY_SKILLS_DIR=str(agy_skills),
+        PATH=f"{tools}:{env['PATH']}",
+        CURL_LOG=str(curl_log),
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    persisted_bin = data / "opencode" / "agy" / "bin" / "agy"
+    persisted_gemini = data / "opencode" / "agy" / "gemini"
+    linked_skill = home / ".gemini" / "config" / "skills" / "opencode-subagent"
+    assert persisted_bin.is_file()
+    assert (home / ".local" / "bin" / "agy").is_symlink()
+    assert (home / ".local" / "bin" / "agy").resolve() == persisted_bin.resolve()
+    assert (home / ".gemini").is_symlink()
+    assert (home / ".gemini").resolve() == persisted_gemini.resolve()
+    assert linked_skill.is_symlink()
+    assert linked_skill.resolve() == (agy_skills / "opencode-subagent").resolve()
+    assert not (home / ".gemini" / "config" / "skills" / "README.md").exists()
+    assert curl_log.read_text().splitlines() == ["-fsSL https://example.invalid/agy/install.sh"]
+    assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 14096"
+
+    # Keep user-added personal skills across container recreation.
+    personal_skill = home / ".gemini" / "config" / "skills" / "personal-skill"
+    personal_skill.mkdir()
+    (personal_skill / "SKILL.md").write_text("custom\n")
+
+    # Simulate container recreation: container layer HOME resets while data volume persists.
+    (home / ".local" / "bin" / "agy").unlink()
+    (home / ".gemini").unlink()
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "127.0.0.1", "4096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    assert len(curl_log.read_text().splitlines()) == 1
+    assert (home / ".local" / "bin" / "agy").resolve() == persisted_bin.resolve()
+    assert (home / ".gemini").resolve() == persisted_gemini.resolve()
+    assert linked_skill.resolve() == (agy_skills / "opencode-subagent").resolve()
+    assert (personal_skill / "SKILL.md").read_text() == "custom\n"
+    for rc_name in (".bashrc", ".profile"):
+        rc_text = (home / rc_name).read_text()
+        assert rc_text.count('export PATH="$HOME/.local/bin:$PATH"') == 1
+    assert (home / ".config" / "fish" / "conf.d" / "agy.fish").read_text() == f'fish_add_path -g "{home}/.local/bin"\n'
+    if compose_name == "compose.yaml":
+        assert 'PATH: "${OPENCODE_HOME:-/home/bun}/.local/bin:' in (ROOT / compose_name).read_text()
+    assert opencode_log.read_text().strip() == "serve --hostname 127.0.0.1 --port 4096"
+
+
+def test_in_container_opencode_subagent_dispatch_script(tmp_path):
+    dispatch = ROOT / "config" / "agy" / "skills" / "opencode-subagent" / "scripts" / "dispatch.sh"
+    assert dispatch.is_file()
+    assert os.access(dispatch, os.X_OK)
+
+    tools = tmp_path / "stub-bin"
+    tools.mkdir()
+    args_log = tmp_path / "args.log"
+    opencode = tools / "opencode"
+    opencode.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\0" "$@" > "$ARGS_LOG"\n'
+        'printf \'%s\\n\' \'{"type":"step_start","sessionID":"ses_test_001","part":{"type":"step-start"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"tool_use","sessionID":"ses_test_001","part":{"tool":"shell"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"text","sessionID":"ses_test_001","part":{"text":"DISPATCH_OK"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"step_finish","sessionID":"ses_test_001","part":{"tokens":{"input":120,"output":8,"reasoning":2}}}\'\n'
+    )
+    opencode.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{tools}:{env['PATH']}",
+        OPENCODE_PORT="14096",
+        ARGS_LOG=str(args_log),
+    )
+
+    prompt = "Line 1 with 'single' and \"double\" quotes\nLine 2 with `backticks` and $HOME"
+    result = subprocess.run(
+        [str(dispatch), "-a", "general", "--auto"],
+        input=prompt, env=env, text=True, capture_output=True, check=True,
+    )
+    recorded = args_log.read_bytes().rstrip(b"\0").decode().split("\0")
+    assert recorded == [
+        "run", "--format", "json",
+        "--server", "http://127.0.0.1:14096",
+        "--archived",
+        "--agent", "general",
+        "--auto",
+        "--", prompt,
+    ]
+    assert "agent: general | model: agent-default" in result.stdout
+    assert "session_id: ses_test_001" in result.stdout
+    assert "tools_used: shell" in result.stdout
+    assert "tokens: in=120 out=8 reasoning=2" in result.stdout
+    assert "DISPATCH_OK" in result.stdout
+
+    # Explicit -m is forwarded verbatim without any implicit fallback.
+    subprocess.run(
+        [str(dispatch), "-a", "general", "-m", "openai/gpt-6.2-astra-fast", "check"],
+        env=env, text=True, capture_output=True, check=True,
+    )
+    recorded_explicit = args_log.read_bytes().rstrip(b"\0").decode().split("\0")
+    assert recorded_explicit == [
+        "run", "--format", "json",
+        "--server", "http://127.0.0.1:14096",
+        "--archived",
+        "--agent", "general",
+        "--model", "openai/gpt-6.2-astra-fast",
+        "--", "check",
+    ]
+
+    # Continuing a session should not inject a --model flag either.
+    subprocess.run(
+        [str(dispatch), "-s", "ses_test_001", "follow up"],
+        env=env, text=True, capture_output=True, check=True,
+    )
+    recorded_follow = args_log.read_bytes().rstrip(b"\0").decode().split("\0")
+    assert "--model" not in recorded_follow
+    assert recorded_follow == [
+        "run", "--format", "json",
+        "--server", "http://127.0.0.1:14096",
+        "--archived",
+        "--session", "ses_test_001",
+        "--", "follow up",
+    ]
+
+
+@pytest.mark.parametrize("compose_name,expected_space", [
+    ("compose.runtime.yaml", "shared"),
+    ("compose.yaml", "both"),
+])
+def test_compose_startup_syncs_agy_memory_mcp_and_hooks(tmp_path, compose_name, expected_space):
+    if shutil.which("bun") is None:
+        pytest.skip("bun is required to test agy memory config sync")
+    script = extract_compose_start_script(compose_name)
+    tools, _, opencode_log = build_agy_startup_stubs(tmp_path)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    profile = tmp_path / "profile-source"
+    mem_root = tmp_path / "memory-root"
+    (profile / "memory-mcp" / "node_modules" / "@modelcontextprotocol" / "server").mkdir(parents=True)
+    (profile / "memory-mcp" / "server.js").write_text("// stub\n")
+    (profile / "memory-plugin").mkdir(parents=True)
+    (profile / "memory-plugin" / "cli.js").write_text("// stub\n")
+    home.mkdir()
+    data.mkdir()
+    mem_root.mkdir()
+
+    # Pre-seed user-managed MCP server and hook to verify non-destructive merge.
+    persisted_cfg = data / "opencode" / "agy" / "gemini" / "config"
+    persisted_cfg.mkdir(parents=True)
+    (persisted_cfg / "mcp_config.json").write_text(json.dumps({
+        "mcpServers": {"custom-tool": {"command": "echo", "args": ["hi"]}},
+    }))
+    (persisted_cfg / "hooks.json").write_text(json.dumps({
+        "custom-hook": {"enabled": True},
+    }))
+
+    env = os.environ.copy()
+    env.pop("OPENCODE_AGY_MEMORY_SPACE", None)
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(data),
+        OPENCODE_INSTALL_AGY="1",
+        OPENCODE_PROFILE_INPUT=str(profile),
+        MEMORY_ROOT=str(mem_root),
+        PATH=f"{tools}:{env['PATH']}",
+        CURL_LOG=str(tmp_path / "curl.log"),
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    mcp_cfg = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text())
+    assert mcp_cfg["mcpServers"]["custom-tool"] == {"command": "echo", "args": ["hi"]}
+    assert mcp_cfg["mcpServers"]["workspace-memory"] == {
+        "command": "bun",
+        "args": ["--no-install", str(profile / "memory-mcp" / "server.js"), "--space", expected_space],
+        "env": {"MEMORY_ROOT": str(mem_root)},
+    }
+
+    hooks_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
+    assert hooks_cfg["custom-hook"] == {"enabled": True}
+    boot = hooks_cfg["workspace-memory-boot"]
+    assert boot["enabled"] is True
+    assert boot["SessionStart"][0]["timeout"] == 5
+    assert f"--root '{mem_root}' --space '{expected_space}'" in boot["SessionStart"][0]["command"]
+    assert str(profile / "memory-plugin" / "cli.js") in boot["SessionStart"][0]["command"]
+
+
+def test_compose_startup_continues_when_agy_download_fails(tmp_path):
+    script = extract_compose_start_script("compose.runtime.yaml")
+    tools, curl_log, opencode_log = build_agy_startup_stubs(tmp_path, curl_fail=True)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    home.mkdir()
+    data.mkdir()
+
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(data),
+        OPENCODE_INSTALL_AGY="1",
+        PATH=f"{tools}:{env['PATH']}",
+        CURL_LOG=str(curl_log),
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    result = subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "4096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    assert "warning: failed to download agy installer" in result.stderr
+    assert not (home / ".local" / "bin" / "agy").exists()
+    assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 4096"
+
+
+def test_compose_startup_skips_agy_when_disabled(tmp_path):
+    script = extract_compose_start_script("compose.runtime.yaml")
+    tools, curl_log, opencode_log = build_agy_startup_stubs(tmp_path)
+    home = tmp_path / "home"
+    data = tmp_path / "opencode-data"
+    home.mkdir()
+    data.mkdir()
+
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(data),
+        OPENCODE_INSTALL_AGY="0",
+        PATH=f"{tools}:{env['PATH']}",
+        CURL_LOG=str(curl_log),
+        OPENCODE_LOG=str(opencode_log),
+    )
+
+    subprocess.run(
+        ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "4096"],
+        env=env, check=True, text=True, capture_output=True,
+    )
+    assert not curl_log.exists()
+    assert not (home / ".gemini").exists()
+    assert not (home / ".local" / "bin" / "agy").exists()
+    assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 4096"
