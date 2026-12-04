@@ -7,6 +7,7 @@ const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const QUOTA_CACHE_TTL_MS = 30_000;
 const REWIND_CTX_START = "<!-- agy-web-rewind-context -->";
 const REWIND_CTX_END = "<!-- /agy-web-rewind-context -->";
+const REWIND_MEDIA_RE = /<!--\s*agy-web-media:\s*(\[[\s\S]*?\])\s*-->/;
 const MAX_REWIND_CONTEXT_CHARS = 24_000;
 
 async function runSubcommand(cmd, { cwd, env, timeoutMs = 20_000 } = {}) {
@@ -85,7 +86,7 @@ function stripRewindContextWrapper(text) {
   return text;
 }
 
-export function expandRewindContextMessages(messages) {
+export function expandRewindContextMessages(messages, sessionId = "") {
   const out = [];
   for (const item of messages) {
     if (item?.type !== "user" || typeof item.text !== "string") {
@@ -117,12 +118,40 @@ export function expandRewindContextMessages(messages) {
         type = "assistant";
         body = block.slice("Assistant:\n".length).trim();
       }
-      if (!type || !body) continue;
+      if (!type) continue;
+
+      let images = [];
+      if (type === "user") {
+        const mediaMatch = body.match(REWIND_MEDIA_RE);
+        if (mediaMatch) {
+          body = body.replace(REWIND_MEDIA_RE, "").trim();
+          try {
+            const parsedFiles = JSON.parse(mediaMatch[1]);
+            if (Array.isArray(parsedFiles) && sessionId && /^[\w-]+$/.test(sessionId)) {
+              const safeFiles = parsedFiles.filter(
+                (f) => typeof f === "string" && /^[\w.-]+$/.test(f) && !f.includes(".."),
+              );
+              if (safeFiles.length) {
+                images = safeFiles.map((filename) => ({
+                  url: `/api/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(filename)}`,
+                  mimeType: guessImageMime(filename),
+                  filename,
+                }));
+                body = body.replace(/^\[附带\s+\d+\s+张图片\]\s*/m, "").trim();
+              }
+            }
+          } catch {
+            // Ignore malformed media metadata comment.
+          }
+        }
+      }
+
+      if (!body && images.length === 0) continue;
       out.push({
         id: crypto.randomUUID(),
         type,
         text: body,
-        images: [],
+        images,
         streaming: false,
         timestamp: item.timestamp || new Date().toISOString(),
       });
@@ -154,6 +183,12 @@ function buildRewindContext(priorMessages) {
       const parts = [];
       if (Array.isArray(m.images) && m.images.length) {
         parts.push(`[附带 ${m.images.length} 张图片]`);
+        const filenames = m.images
+          .map((img) => img?.filename)
+          .filter((f) => typeof f === "string" && /^[\w.-]+$/.test(f) && !f.includes(".."));
+        if (filenames.length) {
+          parts.push(`<!-- agy-web-media: ${JSON.stringify(filenames)} -->`);
+        }
       }
       if (m.text?.trim()) parts.push(m.text.trim());
       if (parts.length) turns.push(`User:\n${parts.join("\n")}`);
@@ -188,6 +223,90 @@ function guessImageMime(filename) {
   if (ext === ".gif") return "image/gif";
   if (ext === ".webp") return "image/webp";
   return "image/png";
+}
+
+function mimeToExt(mimeType) {
+  const m = String(mimeType || "").toLowerCase();
+  if (m === "image/jpeg" || m === "image/jpg") return ".jpg";
+  if (m === "image/gif") return ".gif";
+  if (m === "image/webp") return ".webp";
+  return ".png";
+}
+
+function resolveMediaFilePath(brainRoot, fallbackSessionId, img) {
+  if (!brainRoot || !img) return null;
+  if (typeof img.url === "string") {
+    const match = img.url.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)$/);
+    if (match) {
+      const sid = decodeURIComponent(match[1]);
+      const filename = decodeURIComponent(match[2]);
+      if (/^[\w-]+$/.test(sid) && /^[\w.-]+$/.test(filename) && !filename.includes("..")) {
+        return {
+          filePath: path.join(brainRoot, sid, ".user_uploaded", filename),
+          filename,
+        };
+      }
+    }
+  }
+  if (
+    typeof img.filename === "string" &&
+    /^[\w.-]+$/.test(img.filename) &&
+    !img.filename.includes("..") &&
+    /^[\w-]+$/.test(fallbackSessionId)
+  ) {
+    return {
+      filePath: path.join(brainRoot, fallbackSessionId, ".user_uploaded", img.filename),
+      filename: img.filename,
+    };
+  }
+  return null;
+}
+
+function copyPriorImagesToSession(priorMessages, brainRoot, sourceSessionId, targetSessionId) {
+  if (!brainRoot || !/^[\w-]+$/.test(targetSessionId)) return priorMessages;
+  const destDir = path.join(brainRoot, targetSessionId, ".user_uploaded");
+  let dirReady = false;
+  let seq = 1;
+
+  return priorMessages.map((msg) => {
+    if (msg?.type !== "user" || !Array.isArray(msg.images) || msg.images.length === 0) {
+      return msg;
+    }
+    const copied = [];
+    for (const img of msg.images) {
+      try {
+        let buf = null;
+        let origName = img?.filename || "";
+        const resolved = resolveMediaFilePath(brainRoot, sourceSessionId, img);
+        if (resolved && fs.existsSync(resolved.filePath)) {
+          buf = fs.readFileSync(resolved.filePath);
+          origName = resolved.filename;
+        } else if (typeof img?.data === "string" && img.data.length > 0) {
+          buf = Buffer.from(img.data, "base64");
+        }
+        if (!buf) {
+          copied.push(img);
+          continue;
+        }
+        if (!dirReady) {
+          fs.mkdirSync(destDir, { recursive: true });
+          dirReady = true;
+        }
+        const safeExt = origName ? path.extname(origName).toLowerCase() : mimeToExt(img?.mimeType);
+        const ext = /^\.(jpg|jpeg|png|gif|webp)$/.test(safeExt) ? safeExt : mimeToExt(img?.mimeType);
+        const destName = `rewind_${seq++}${ext}`;
+        fs.writeFileSync(path.join(destDir, destName), buf);
+        copied.push({
+          url: `/api/sessions/${encodeURIComponent(targetSessionId)}/media/${encodeURIComponent(destName)}`,
+          mimeType: img?.mimeType || guessImageMime(destName),
+          filename: destName,
+        });
+      } catch {
+        copied.push(img);
+      }
+    }
+    return { ...msg, images: copied };
+  });
 }
 
 function parseTranscriptUserTurns(brainRoot, sessionId) {
@@ -244,7 +363,14 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
   // Map transcript turns onto replayed user messages in order, inserting synthetic
   // user bubbles for image-only turns that ACP session/load does not emit.
   const out = [...messages];
+  // Any transcript turns belong after a reconstructed rewind divider (if present).
   let searchFrom = 0;
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i]?.type === "divider") {
+      searchFrom = i + 1;
+      break;
+    }
+  }
 
   for (const turn of turns) {
     if (turn.text) {
@@ -879,7 +1005,7 @@ export class AcpBridge {
     } finally {
       state.replaying = false;
       finalizeStreamingItems(state.messages);
-      state.messages = expandRewindContextMessages(state.messages);
+      state.messages = expandRewindContextMessages(state.messages, sessionId);
       state.messages = hydrateMessagesWithTranscriptImages(state.messages, this.brainRoot, sessionId);
     }
 
@@ -1031,12 +1157,19 @@ export class AcpBridge {
       }
     }
 
-    const rewindContext = buildRewindContext(priorMessages);
+    const copiedPriorMessages = copyPriorImagesToSession(
+      priorMessages,
+      this.brainRoot,
+      sessionId,
+      newState.sessionId,
+    );
+
+    const rewindContext = buildRewindContext(copiedPriorMessages);
     newState.pendingRewindContext = rewindContext;
     newState.title = source.title ? `${source.title} (回溯)` : "回溯对话";
 
     // Preserve visual prior timeline + a clean divider so the user sees retained context.
-    const previewMessages = priorMessages
+    const previewMessages = copiedPriorMessages
       .filter((m) => m.type === "user" || m.type === "assistant" || m.type === "divider")
       .map((m) => ({
         ...m,
@@ -1058,17 +1191,19 @@ export class AcpBridge {
     for (const img of Array.isArray(targetMsg.images) ? targetMsg.images : []) {
       if (img?.data) {
         draftImages.push({ mimeType: img.mimeType || "image/png", data: img.data, name: img.filename || "image" });
-      } else if (img?.filename && /^[\w-]+$/.test(sessionId) && /^[\w.-]+$/.test(img.filename)) {
-        try {
-          const fp = path.join(this.brainRoot, sessionId, ".user_uploaded", img.filename);
-          const buf = fs.readFileSync(fp);
-          draftImages.push({
-            mimeType: img.mimeType || guessImageMime(img.filename),
-            data: buf.toString("base64"),
-            name: img.filename,
-          });
-        } catch {
-          // Skip missing media file on disk.
+      } else {
+        const resolved = resolveMediaFilePath(this.brainRoot, sessionId, img);
+        if (resolved) {
+          try {
+            const buf = fs.readFileSync(resolved.filePath);
+            draftImages.push({
+              mimeType: img.mimeType || guessImageMime(resolved.filename),
+              data: buf.toString("base64"),
+              name: resolved.filename,
+            });
+          } catch {
+            // Skip missing media file on disk.
+          }
         }
       }
     }

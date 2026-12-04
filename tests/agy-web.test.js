@@ -612,6 +612,127 @@ test("agy-web rewind creates a clean session with prior context injected once an
   }
 });
 
+test("agy-web rewind copies prior images into the new session and restores them on reload even after source cleanup", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-rewind-img-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+
+  const brainRoot = path.join(dir, "brain");
+  const sid = "ses_existing";
+  const logsDir = path.join(brainRoot, sid, ".system_generated", "logs");
+  const mediaDir = path.join(brainRoot, sid, ".user_uploaded");
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(mediaDir, { recursive: true });
+  await writeFile(path.join(mediaDir, "pic1.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  await writeFile(path.join(mediaDir, "anim2.gif"), Buffer.from("GIF89a"));
+  await writeFile(
+    path.join(logsDir, "transcript.jsonl"),
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: "2026-12-04T08:00:00Z",
+        content: `<USER_REQUEST>\nHello history\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- ${mediaDir}/pic1.jpg\n</ADDITIONAL_METADATA>`,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "USER_INPUT",
+        created_at: "2026-12-04T08:01:00Z",
+        content: `<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- ${mediaDir}/anim2.gif\n</ADDITIONAL_METADATA>`,
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    brainRoot,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // Load existing session (has pic1.jpg on "Hello history" + image-only anim2.gif) and add a bad turn
+    const wsUrl = url(`/ws?sessionId=${sid}`).toString().replace(/^http/, "ws");
+    const ws = new WebSocket(wsUrl, { headers: auth });
+    await new Promise((res, rej) => { ws.addEventListener("open", res); ws.addEventListener("error", rej); });
+    const waitTurnEnd = (targetSid) =>
+      new Promise((res) => {
+        const handler = (ev) => {
+          const m = JSON.parse(String(ev.data));
+          if (m.type === "turn_end" && m.sessionId === targetSid) {
+            ws.removeEventListener("message", handler);
+            res(m);
+          }
+        };
+        ws.addEventListener("message", handler);
+      });
+
+    await fetch(url(`/api/sessions/${sid}`), { headers: auth });
+    const p1 = waitTurnEnd(sid);
+    await fetch(url(`/api/sessions/${sid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Bad turn after images" }),
+    });
+    await p1;
+
+    const loaded = await (await fetch(url(`/api/sessions/${sid}`), { headers: auth })).json();
+    const badMsg = loaded.snapshot.messages.find((m) => m.type === "user" && m.text === "Bad turn after images");
+    expect(badMsg).toBeTruthy();
+
+    // Rewind to the bad turn
+    const rewound = await (
+      await fetch(url(`/api/sessions/${sid}/rewind`), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: badMsg.id }),
+      })
+    ).json();
+    const newSid = rewound.snapshot.sessionId;
+
+    // Preview images already point to the new session's copied media files
+    const previewUsers = rewound.snapshot.messages.filter((m) => m.type === "user");
+    expect(previewUsers.map((m) => m.images?.[0]?.url)).toEqual([
+      `/api/sessions/${newSid}/media/rewind_1.jpg`,
+      `/api/sessions/${newSid}/media/rewind_2.gif`,
+    ]);
+
+    // Send first post-rewind turn, then delete the old source session's directory completely
+    ws.send(JSON.stringify({ type: "subscribe", sessionId: newSid, silent: true }));
+    const p2 = waitTurnEnd(newSid);
+    await fetch(url(`/api/sessions/${newSid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Clean turn" }),
+    });
+    await p2;
+    await rm(path.join(brainRoot, sid), { recursive: true, force: true });
+
+    // Reload from ACP and verify both pre-rewind images survive and serve HTTP 200
+    const reloaded = await (await fetch(url(`/api/sessions/${newSid}?reload=1`), { headers: auth })).json();
+    const reloadedUsers = reloaded.snapshot.messages.filter((m) => m.type === "user");
+    expect(reloadedUsers.map((m) => [m.text, m.images?.map((i) => i.url) || []])).toEqual([
+      ["Hello history", [`/api/sessions/${newSid}/media/rewind_1.jpg`]],
+      ["", [`/api/sessions/${newSid}/media/rewind_2.gif`]],
+      ["Clean turn", []],
+    ]);
+
+    const gifRes = await fetch(url(`/api/sessions/${newSid}/media/rewind_2.gif`), { headers: auth });
+    expect(gifRes.status).toBe(200);
+    expect(gifRes.headers.get("content-type")).toBe("image/gif");
+    expect(await gifRes.text()).toBe("GIF89a");
+
+    ws.close();
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("agy-web supports account quota query, plan updates, and session deletion", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-extras-"));
   const mockPath = path.join(dir, "mock-acp.js");
