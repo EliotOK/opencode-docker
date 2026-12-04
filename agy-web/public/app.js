@@ -25,7 +25,6 @@ const el = {
   themeColorMeta: document.getElementById("theme-color-meta"),
   wsDot: document.getElementById("ws-dot"),
   newChatBtn: document.getElementById("new-chat-btn"),
-  quickNewBtn: document.getElementById("quick-new-btn"),
   forkBtn: document.getElementById("fork-btn"),
   reloadBtn: document.getElementById("reload-btn"),
   sessionList: document.getElementById("session-list"),
@@ -1695,7 +1694,6 @@ el.themeToggle.addEventListener("click", () => {
   applyTheme(next);
 });
 el.newChatBtn.addEventListener("click", createNewSession);
-el.quickNewBtn.addEventListener("click", createNewSession);
 el.forkBtn.addEventListener("click", forkCurrentSession);
 el.reloadBtn.addEventListener("click", () => {
   if (state.currentSessionId) {
