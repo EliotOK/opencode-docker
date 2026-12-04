@@ -152,6 +152,24 @@ async function handle(msg) {
       },
     });
 
+    if (textBlock.includes("EMIT_PLAN")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "plan",
+            entries: [
+              { content: "Inspect codebase", status: "completed" },
+              { content: "Implement feature", status: "in_progress" },
+              { content: "Run tests", status: "pending" },
+            ],
+          },
+        },
+      });
+    }
+
     if (textBlock.includes("NEED_PERM")) {
       send({
         jsonrpc: "2.0",
@@ -426,6 +444,279 @@ test("agy-web hydrates historical uploaded images from transcript and serves med
     // Reject traversal & unauthenticated access
     expect((await fetch(url("/api/sessions/ses_existing/media/uploaded_media_2.gif"))).status).toBe(401);
     expect((await fetch(url("/api/sessions/ses_existing/media/..%2Fsecret.txt"), { headers: auth })).status).toBe(404);
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-web rewind creates a clean session with prior context injected once and returns draft", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-rewind-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // Load existing session ("Hello history" -> "Welcome back!"), switch model, and send a second "bad" turn
+    await fetch(url("/api/sessions/ses_existing"), { headers: auth });
+    await fetch(url("/api/sessions/ses_existing/config"), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ configId: "model", value: "gemini-4-hydrogen" }),
+    });
+
+    // Connect WS to observe turn_end cleanly
+    const wsUrl = url("/ws?sessionId=ses_existing").toString().replace(/^http/, "ws");
+    const ws = new WebSocket(wsUrl, { headers: auth });
+    await new Promise((res, rej) => { ws.addEventListener("open", res); ws.addEventListener("error", rej); });
+    const waitTurnEnd = (targetSid) =>
+      new Promise((res) => {
+        const handler = (ev) => {
+          const m = JSON.parse(String(ev.data));
+          if (m.type === "turn_end" && m.sessionId === targetSid) {
+            ws.removeEventListener("message", handler);
+            res(m);
+          }
+        };
+        ws.addEventListener("message", handler);
+      });
+
+    const p1 = waitTurnEnd("ses_existing");
+    await fetch(url("/api/sessions/ses_existing/prompt"), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Bad turn prompt" }),
+    });
+    await p1;
+
+    const beforeRewind = await (await fetch(url("/api/sessions/ses_existing"), { headers: auth })).json();
+    const badUserMsg = beforeRewind.snapshot.messages.find((m) => m.type === "user" && m.text === "Bad turn prompt");
+    expect(badUserMsg).toBeTruthy();
+
+    // Validation checks
+    expect(
+      (
+        await fetch(url("/api/sessions/ses_existing/rewind"), {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(url("/api/sessions/ses_existing/rewind"), {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ messageId: "nonexistent" }),
+        })
+      ).status,
+    ).toBe(404);
+
+    // Rewind to the bad turn
+    const rewindRes = await fetch(url("/api/sessions/ses_existing/rewind"), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId: badUserMsg.id }),
+    });
+    expect(rewindRes.status).toBe(201);
+    const rewound = await rewindRes.json();
+    const newSid = rewound.snapshot.sessionId;
+    expect(newSid).not.toBe("ses_existing");
+    expect(rewound.draft.text).toBe("Bad turn prompt");
+    expect(rewound.snapshot.configOptions.find((o) => o.id === "model").currentValue).toBe("gemini-4-hydrogen");
+    expect(rewound.snapshot.messages.map((m) => m.type)).toEqual(["user", "assistant", "divider"]);
+
+    // Subscribe to new session and send a clean revised prompt
+    ws.send(JSON.stringify({ type: "subscribe", sessionId: newSid, silent: true }));
+    const p2 = waitTurnEnd(newSid);
+    await fetch(url(`/api/sessions/${newSid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Revised good prompt" }),
+    });
+    await p2;
+
+    const afterFirst = await (await fetch(url(`/api/sessions/${newSid}`), { headers: auth })).json();
+    const lastUser = afterFirst.snapshot.messages.filter((m) => m.type === "user").at(-1);
+    const lastReply = afterFirst.snapshot.messages.filter((m) => m.type === "assistant").at(-1);
+    // UI user bubble stays clean without hidden rewind wrapper
+    expect(lastUser.text).toBe("Revised good prompt");
+    // Mock ACP echoed the full prompt it received: includes prior context, excludes bad turn
+    expect(lastReply.text).toContain("Hello history");
+    expect(lastReply.text).toContain("Welcome back!");
+    expect(lastReply.text).toContain("Revised good prompt");
+    expect(lastReply.text).not.toContain("Bad turn prompt");
+
+    // Second prompt should NOT re-inject the rewind context wrapper
+    const p3 = waitTurnEnd(newSid);
+    await fetch(url(`/api/sessions/${newSid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Follow-up turn" }),
+    });
+    await p3;
+    const afterSecond = await (await fetch(url(`/api/sessions/${newSid}`), { headers: auth })).json();
+    const secondReply = afterSecond.snapshot.messages.filter((m) => m.type === "assistant").at(-1);
+    expect(secondReply.text).toBe("Echo: Follow-up turn");
+
+    ws.close();
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-web supports account quota query, plan updates, and session deletion", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-extras-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  const quotaScriptPath = path.join(dir, "mock-quota.js");
+  const quotaCounterPath = path.join(dir, "quota-count.txt");
+  const cleanScriptPath = path.join(dir, "mock-clean.js");
+  const cleanedLogPath = path.join(dir, "cleaned.txt");
+
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+  await writeFile(
+    quotaScriptPath,
+    `
+import fs from "node:fs";
+const p = ${JSON.stringify(quotaCounterPath)};
+const n = fs.existsSync(p) ? Number(fs.readFileSync(p, "utf8")) + 1 : 1;
+fs.writeFileSync(p, String(n));
+const frac = Math.max(0, 0.95 - (n - 1) * 0.1);
+process.stdout.write(JSON.stringify({
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      description: "Shared limits",
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Neon",
+          buckets: [
+            { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: frac, reset_time: "2026-12-04T12:18:20Z" },
+            { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.98, reset_time: "2026-12-10T11:13:12Z" }
+          ]
+        },
+        {
+          name: "Claude and GPT models",
+          description: "Models within this group: Claude Opus 5.5",
+          buckets: [
+            { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }
+          ]
+        }
+      ]
+    }
+  }
+}));
+`,
+  );
+  await writeFile(
+    cleanScriptPath,
+    `
+import fs from "node:fs";
+const id = process.argv[2] || "";
+if (id === "fail_clean") {
+  process.stderr.write("disk busy");
+  process.exit(1);
+}
+fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
+`,
+  );
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+    quotaCommand: ["bun", quotaScriptPath],
+    cleanCommand: ["bun", cleanScriptPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // 1) Quota query, normalization of epoch-0 reset_time, caching, and forced refresh
+    const q1 = await (await fetch(url("/api/quota"), { headers: auth })).json();
+    expect(q1.quota.groups.length).toBe(2);
+    expect(q1.quota.groups[0].buckets[0].remainingPercent).toBe(95);
+    expect(q1.quota.groups[0].buckets[0].resetTime).toBe("2026-12-04T12:18:20Z");
+    expect(q1.quota.groups[1].buckets[0].resetTime).toBeNull();
+
+    // Cached call should not re-invoke script
+    const q2 = await (await fetch(url("/api/quota"), { headers: auth })).json();
+    expect(q2.quota.groups[0].buckets[0].remainingPercent).toBe(95);
+
+    // Forced refresh should re-invoke script
+    const q3 = await (await fetch(url("/api/quota?refresh=1"), { headers: auth })).json();
+    expect(q3.quota.groups[0].buckets[0].remainingPercent).toBe(85);
+
+    // 2) Plan updates stream over WS and persist on snapshot
+    const created = await (
+      await fetch(url("/api/sessions"), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const sid = created.snapshot.sessionId;
+
+    const wsUrl = url(`/ws?sessionId=${sid}`).toString().replace(/^http/, "ws");
+    const ws = new WebSocket(wsUrl, { headers: auth });
+    await new Promise((res, rej) => { ws.addEventListener("open", res); ws.addEventListener("error", rej); });
+
+    const seen = [];
+    const turnDone = new Promise((res) => {
+      ws.addEventListener("message", (ev) => {
+        const m = JSON.parse(String(ev.data));
+        seen.push(m);
+        if (m.type === "turn_end" && m.sessionId === sid) res(m);
+      });
+    });
+
+    await fetch(url(`/api/sessions/${sid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Please EMIT_PLAN now" }),
+    });
+    await turnDone;
+
+    expect(seen.some((m) => m.type === "session_update" && Array.isArray(m.snapshotDelta?.plan))).toBe(true);
+    const snap = await (await fetch(url(`/api/sessions/${sid}`), { headers: auth })).json();
+    expect(snap.snapshot.plan.map((p) => [p.content, p.status])).toEqual([
+      ["Inspect codebase", "completed"],
+      ["Implement feature", "in_progress"],
+      ["Run tests", "pending"],
+    ]);
+
+    // 3) Delete session rejects bad IDs, surfaces clean failures, and broadcasts session_deleted on success
+    expect((await fetch(url("/api/sessions/bad..id"), { method: "DELETE", headers: auth })).status).toBe(400);
+    expect((await fetch(url("/api/sessions/fail_clean"), { method: "DELETE", headers: auth })).status).toBe(500);
+
+    const deletedEvent = new Promise((res) => {
+      ws.addEventListener("message", (ev) => {
+        const m = JSON.parse(String(ev.data));
+        if (m.type === "session_deleted" && m.sessionId === sid) res(m);
+      });
+    });
+    const delRes = await fetch(url(`/api/sessions/${sid}`), { method: "DELETE", headers: auth });
+    expect(delRes.status).toBe(200);
+    expect((await delRes.json()).ok).toBe(true);
+    await deletedEvent;
+    expect(await Bun.file(cleanedLogPath).text()).toContain(`${sid}\n`);
+
+    ws.close();
   } finally {
     await instance.stop(true);
     await rm(dir, { recursive: true, force: true });

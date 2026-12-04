@@ -39,6 +39,15 @@
       <div id="session-list" class="session-list" role="list"></div>
 
       <div class="sidebar-footer">
+        <button id="sidebar-quota-btn" class="sidebar-quota-btn" type="button" title="查看并刷新账号剩余额度">
+          <span class="sidebar-quota-head">
+            <span class="sidebar-quota-label">账号额度</span>
+            <span id="sidebar-quota-summary" class="sidebar-quota-summary">查询中…</span>
+          </span>
+          <span class="quota-mini-track" aria-hidden="true">
+            <span id="sidebar-quota-fill" class="quota-mini-fill" style="width: 0%"></span>
+          </span>
+        </button>
         <div id="workspace-path" class="footer-meta" title="工作区路径"></div>
         <div id="agent-version" class="footer-meta"></div>
       </div>
@@ -60,6 +69,10 @@
         </div>
         <div class="topbar-right">
           <span id="usage-badge" class="usage-badge" hidden></span>
+          <button id="quota-btn" class="quota-pill" type="button" title="查看可用额度" aria-label="查看可用额度">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14l4-4"/><path d="M4.93 19.07a10 10 0 1 1 14.14 0"/></svg>
+            <span id="quota-pill-text">--</span>
+          </button>
           <button id="fork-btn" class="icon-btn" type="button" title="分叉当前会话" aria-label="分叉会话">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3.5 3.5 0 0 0 3.5 3.5h5A3.5 3.5 0 0 0 18 10.5v-2M12 14v1.5"/></svg>
           </button>
@@ -71,6 +84,8 @@
           </button>
         </div>
       </header>
+
+      <section id="plan-dock" class="plan-dock" hidden></section>
 
       <section id="messages-viewport" class="messages-viewport" aria-live="polite">
         <div id="messages" class="messages"></div>
@@ -116,6 +131,33 @@
       </button>
     </div>
     <div id="config-sheet-body" class="sheet-body"></div>
+  </section>
+
+  <div id="quota-sheet-backdrop" class="sheet-backdrop" hidden></div>
+  <section id="quota-sheet" class="config-sheet" role="dialog" aria-modal="true" aria-label="账号可用额度" hidden>
+    <div class="sheet-header">
+      <h2>账号可用额度</h2>
+      <div class="sheet-header-actions">
+        <button id="refresh-quota-btn" class="icon-btn" type="button" title="刷新额度" aria-label="刷新额度">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button id="close-quota-btn" class="icon-btn" type="button" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="quota-sheet-body" class="sheet-body"></div>
+  </section>
+
+  <div id="confirm-backdrop" class="sheet-backdrop" hidden></div>
+  <section id="confirm-modal" class="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+    <h2 id="confirm-title" class="confirm-title"></h2>
+    <p id="confirm-desc" class="confirm-desc"></p>
+    <div id="confirm-preview" class="confirm-preview" hidden></div>
+    <div class="confirm-actions">
+      <button id="confirm-cancel-btn" class="secondary-btn" type="button">取消</button>
+      <button id="confirm-ok-btn" class="primary-btn" type="button">确认</button>
+    </div>
   </section>
 
   <div id="toast-container" class="toast-container" aria-live="status"></div>

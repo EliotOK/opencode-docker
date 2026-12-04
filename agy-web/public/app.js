@@ -2,6 +2,10 @@ const state = {
   sessions: [],
   currentSessionId: null,
   snapshot: null,
+  quota: null,
+  quotaLoading: false,
+  quotaError: "",
+  planOpen: false,
   ws: null,
   wsConnected: false,
   reconnectAttempt: 0,
@@ -25,12 +29,18 @@ const el = {
   forkBtn: document.getElementById("fork-btn"),
   reloadBtn: document.getElementById("reload-btn"),
   sessionList: document.getElementById("session-list"),
+  sidebarQuotaBtn: document.getElementById("sidebar-quota-btn"),
+  sidebarQuotaSummary: document.getElementById("sidebar-quota-summary"),
+  sidebarQuotaFill: document.getElementById("sidebar-quota-fill"),
   workspacePath: document.getElementById("workspace-path"),
   agentVersion: document.getElementById("agent-version"),
   sessionTitle: document.getElementById("session-title"),
   configPill: document.getElementById("config-pill"),
   configPillText: document.getElementById("config-pill-text"),
   usageBadge: document.getElementById("usage-badge"),
+  quotaBtn: document.getElementById("quota-btn"),
+  quotaPillText: document.getElementById("quota-pill-text"),
+  planDock: document.getElementById("plan-dock"),
   viewport: document.getElementById("messages-viewport"),
   messages: document.getElementById("messages"),
   scrollBottomBtn: document.getElementById("scroll-bottom-btn"),
@@ -47,6 +57,18 @@ const el = {
   configSheetBackdrop: document.getElementById("config-sheet-backdrop"),
   configSheetBody: document.getElementById("config-sheet-body"),
   closeSheetBtn: document.getElementById("close-sheet-btn"),
+  quotaSheet: document.getElementById("quota-sheet"),
+  quotaSheetBackdrop: document.getElementById("quota-sheet-backdrop"),
+  quotaSheetBody: document.getElementById("quota-sheet-body"),
+  closeQuotaBtn: document.getElementById("close-quota-btn"),
+  refreshQuotaBtn: document.getElementById("refresh-quota-btn"),
+  confirmBackdrop: document.getElementById("confirm-backdrop"),
+  confirmModal: document.getElementById("confirm-modal"),
+  confirmTitle: document.getElementById("confirm-title"),
+  confirmDesc: document.getElementById("confirm-desc"),
+  confirmPreview: document.getElementById("confirm-preview"),
+  confirmCancelBtn: document.getElementById("confirm-cancel-btn"),
+  confirmOkBtn: document.getElementById("confirm-ok-btn"),
   toastContainer: document.getElementById("toast-container"),
 };
 
@@ -279,6 +301,310 @@ function closeConfigSheet() {
   el.configSheet.hidden = true;
 }
 
+function openQuotaSheet() {
+  el.quotaSheetBackdrop.hidden = false;
+  el.quotaSheet.hidden = false;
+  renderQuotaSheet();
+  fetchQuota({ force: !state.quota, silent: true });
+}
+
+function closeQuotaSheet() {
+  el.quotaSheetBackdrop.hidden = true;
+  el.quotaSheet.hidden = true;
+}
+
+let activeConfirmResolver = null;
+
+function closeConfirmModal(accepted = false) {
+  el.confirmBackdrop.hidden = true;
+  el.confirmModal.hidden = true;
+  const resolve = activeConfirmResolver;
+  activeConfirmResolver = null;
+  if (resolve) resolve(accepted);
+}
+
+function askConfirm({ title, description, preview = "", confirmText = "确认", danger = false }) {
+  if (activeConfirmResolver) closeConfirmModal(false);
+  el.confirmTitle.textContent = title;
+  el.confirmDesc.textContent = description;
+  if (preview) {
+    el.confirmPreview.textContent = preview.length > 220 ? `${preview.slice(0, 220)}…` : preview;
+    el.confirmPreview.hidden = false;
+  } else {
+    el.confirmPreview.hidden = true;
+  }
+  el.confirmOkBtn.textContent = confirmText;
+  el.confirmOkBtn.classList.toggle("danger", Boolean(danger));
+  el.confirmBackdrop.hidden = false;
+  el.confirmModal.hidden = false;
+  return new Promise((resolve) => {
+    activeConfirmResolver = resolve;
+  });
+}
+
+// Quota rendering & fetching
+function quotaLevel(pct) {
+  if (!Number.isFinite(pct)) return "";
+  if (pct <= 15) return "danger";
+  if (pct <= 35) return "warn";
+  return "ok";
+}
+
+function formatResetTime(iso) {
+  if (!iso) return "满额未消耗";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts) || ts <= 0) return "满额未消耗";
+  const diffMs = ts - Date.now();
+  const d = new Date(ts);
+  const absStr = d.toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  if (diffMs <= 60_000) return `即将刷新 · ${absStr}`;
+  const totalMin = Math.round(diffMs / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}天`);
+  if (hours > 0) parts.push(`${hours}小时`);
+  if (days === 0 && mins > 0) parts.push(`${mins}分钟`);
+  return `${parts.join("") || "1分钟"}后刷新 · ${absStr}`;
+}
+
+function formatBucketLabel(bucket) {
+  const w = String(bucket?.window || "").toLowerCase();
+  if (w === "5h") return "5 小时额度";
+  if (w === "weekly") return "每周额度";
+  return bucket?.name || "剩余额度";
+}
+
+function pickPrimaryQuotaGroup(groups) {
+  if (!Array.isArray(groups) || !groups.length) return null;
+  const modelOpt = (state.snapshot?.configOptions || []).find((o) => o.id === "model");
+  const curModel = String(modelOpt?.currentValue || "").toLowerCase();
+  if (curModel.includes("claude") || curModel.includes("gpt") || curModel.includes("opus") || curModel.includes("sonnet")) {
+    const match = groups.find((g) => /claude|gpt/i.test(g.name));
+    if (match) return match;
+  }
+  return groups.find((g) => /gemini/i.test(g.name)) || groups[0];
+}
+
+function renderQuotaSummary() {
+  const groups = state.quota?.groups || [];
+  const primary = pickPrimaryQuotaGroup(groups);
+  if (!primary || !primary.buckets?.length) {
+    el.quotaPillText.textContent = state.quotaLoading ? "…" : "--";
+    el.quotaBtn.className = "quota-pill";
+    el.sidebarQuotaSummary.textContent = state.quotaError ? "查询失败（点此重试）" : state.quotaLoading ? "查询中…" : "点击查询";
+    el.sidebarQuotaFill.style.width = "0%";
+    el.sidebarQuotaFill.className = "quota-mini-fill";
+    return;
+  }
+
+  const pcts = primary.buckets.map((b) => b.remainingPercent).filter((n) => Number.isFinite(n));
+  const minPct = pcts.length ? Math.min(...pcts) : null;
+  const lvl = quotaLevel(minPct);
+
+  el.quotaPillText.textContent = minPct !== null ? `${minPct}%` : "--";
+  el.quotaBtn.className = `quota-pill${lvl ? ` ${lvl}` : ""}`;
+
+  const b5h = primary.buckets.find((b) => b.window === "5h");
+  const bWeek = primary.buckets.find((b) => b.window === "weekly");
+  const shortName = /gemini/i.test(primary.name) ? "Gemini" : /claude|gpt/i.test(primary.name) ? "Claude/GPT" : primary.name;
+  const bits = [];
+  if (b5h && Number.isFinite(b5h.remainingPercent)) bits.push(`5h ${b5h.remainingPercent}%`);
+  if (bWeek && Number.isFinite(bWeek.remainingPercent)) bits.push(`周 ${bWeek.remainingPercent}%`);
+  el.sidebarQuotaSummary.textContent = bits.length ? `${shortName} · ${bits.join(" / ")}` : `${shortName} ${minPct ?? "--"}%`;
+  el.sidebarQuotaFill.style.width = `${minPct ?? 0}%`;
+  el.sidebarQuotaFill.className = `quota-mini-fill${lvl === "warn" || lvl === "danger" ? ` ${lvl}` : ""}`;
+}
+
+function renderQuotaSheet() {
+  el.refreshQuotaBtn.classList.toggle("spinning", state.quotaLoading);
+  el.refreshQuotaBtn.disabled = state.quotaLoading;
+  el.quotaSheetBody.innerHTML = "";
+
+  if (state.quotaError) {
+    const errDiv = document.createElement("div");
+    errDiv.className = "quota-error";
+    errDiv.textContent = state.quotaError;
+    el.quotaSheetBody.appendChild(errDiv);
+  }
+
+  const groups = state.quota?.groups || [];
+  if (!groups.length) {
+    const info = document.createElement("div");
+    info.className = "quota-footnote";
+    info.textContent = state.quotaLoading ? "正在从 Antigravity 查询账号剩余额度…" : "暂无额度数据，点右上角刷新试试。";
+    el.quotaSheetBody.appendChild(info);
+    return;
+  }
+
+  for (const group of groups) {
+    const card = document.createElement("div");
+    card.className = "quota-group-card";
+
+    const title = document.createElement("div");
+    title.className = "quota-group-title";
+    title.textContent = group.name;
+    card.appendChild(title);
+
+    if (group.description) {
+      const models = document.createElement("div");
+      models.className = "quota-group-models";
+      models.textContent = group.description.replace(/^Models within this group:\s*/i, "包含模型：");
+      card.appendChild(models);
+    }
+
+    for (const bucket of group.buckets || []) {
+      const wrap = document.createElement("div");
+      wrap.className = "quota-bucket";
+
+      const pct = Number.isFinite(bucket.remainingPercent) ? bucket.remainingPercent : 0;
+      const lvl = quotaLevel(bucket.remainingPercent);
+
+      const row = document.createElement("div");
+      row.className = "quota-bucket-row";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "quota-bucket-name";
+      nameSpan.textContent = formatBucketLabel(bucket);
+      const pctSpan = document.createElement("span");
+      pctSpan.className = `quota-bucket-pct${lvl === "warn" || lvl === "danger" ? ` ${lvl}` : ""}`;
+      pctSpan.textContent = Number.isFinite(bucket.remainingPercent) ? `${bucket.remainingPercent}%` : "--";
+      row.appendChild(nameSpan);
+      row.appendChild(pctSpan);
+
+      const track = document.createElement("div");
+      track.className = "quota-bar-track";
+      const fill = document.createElement("div");
+      fill.className = `quota-bar-fill${lvl === "warn" || lvl === "danger" ? ` ${lvl}` : ""}`;
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+
+      const meta = document.createElement("div");
+      meta.className = "quota-bucket-meta";
+      meta.textContent = formatResetTime(bucket.resetTime);
+
+      wrap.appendChild(row);
+      wrap.appendChild(track);
+      wrap.appendChild(meta);
+      card.appendChild(wrap);
+    }
+
+    el.quotaSheetBody.appendChild(card);
+  }
+
+  const foot = document.createElement("div");
+  foot.className = "quota-footnote";
+  const updated = state.quota?.fetchedAt
+    ? new Date(state.quota.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "";
+  foot.textContent = `${updated ? `更新于 ${updated} · ` : ""}同组模型共享 5 小时与每周额度，点击右上角可手动刷新。`;
+  el.quotaSheetBody.appendChild(foot);
+}
+
+async function fetchQuota({ force = false, silent = true } = {}) {
+  if (state.quotaLoading) return;
+  state.quotaLoading = true;
+  state.quotaError = "";
+  renderQuotaSummary();
+  if (!el.quotaSheet.hidden) renderQuotaSheet();
+  try {
+    const data = await api(`/api/quota${force ? "?refresh=1" : ""}`);
+    state.quota = data.quota || null;
+  } catch (err) {
+    state.quotaError = err.message || "查询额度失败";
+    if (!silent) showToast(`查询额度失败：${state.quotaError}`);
+  } finally {
+    state.quotaLoading = false;
+    renderQuotaSummary();
+    if (!el.quotaSheet.hidden) renderQuotaSheet();
+  }
+}
+
+// Plan checklist rendering
+function normalizePlanStatus(raw) {
+  const s = String(raw || "pending").toLowerCase();
+  if (s === "done" || s === "completed") return "completed";
+  if (s === "in_progress" || s === "running") return "in_progress";
+  if (s === "failed" || s === "error") return "failed";
+  if (s === "skipped") return "skipped";
+  return "pending";
+}
+
+function planStatusIcon(status) {
+  if (status === "completed") return "✓";
+  if (status === "in_progress") return "●";
+  if (status === "failed") return "✕";
+  if (status === "skipped") return "–";
+  return "○";
+}
+
+function renderPlan() {
+  const entries = Array.isArray(state.snapshot?.plan) ? state.snapshot.plan : [];
+  if (!entries.length) {
+    el.planDock.hidden = true;
+    el.planDock.innerHTML = "";
+    return;
+  }
+
+  const normalized = entries.map((e) => ({
+    text: String(e?.content || e?.title || "").trim() || "未命名步骤",
+    status: normalizePlanStatus(e?.status),
+  }));
+  const doneCount = normalized.filter((e) => e.status === "completed").length;
+  const active = normalized.find((e) => e.status === "in_progress");
+  const allDone = doneCount === normalized.length;
+
+  let details = el.planDock.querySelector("details.plan-card");
+  if (!details) {
+    el.planDock.innerHTML = "";
+    details = document.createElement("details");
+    details.className = "plan-card";
+    details.open = state.planOpen;
+    details.addEventListener("toggle", () => {
+      state.planOpen = details.open;
+    });
+    const summary = document.createElement("summary");
+    const list = document.createElement("ul");
+    list.className = "plan-list";
+    details.appendChild(summary);
+    details.appendChild(list);
+    el.planDock.appendChild(details);
+  }
+
+  const summary = details.querySelector("summary");
+  const indicator = active
+    ? '<span class="pulse-dot"></span>'
+    : `<span class="plan-icon" style="color:${allDone ? "var(--success)" : "var(--text-muted)"}">${allDone ? "✓" : "☰"}</span>`;
+  const heading = active
+    ? active.text
+    : allDone
+      ? "全部步骤已完成"
+      : normalized.find((e) => e.status === "pending")?.text || "执行计划";
+  summary.innerHTML =
+    `${indicator}` +
+    `<span class="plan-summary-title">${escapeHtml(heading)}</span>` +
+    `<span class="plan-counter">${doneCount} / ${normalized.length}</span>` +
+    `<span class="plan-caret">▾</span>`;
+
+  const list = details.querySelector(".plan-list");
+  list.innerHTML = "";
+  for (const item of normalized) {
+    const li = document.createElement("li");
+    li.className = `plan-entry ${item.status}`;
+    const icon = document.createElement("span");
+    icon.className = "plan-icon";
+    icon.textContent = planStatusIcon(item.status);
+    const text = document.createElement("span");
+    text.className = "plan-entry-text";
+    text.textContent = item.text;
+    li.appendChild(icon);
+    li.appendChild(text);
+    list.appendChild(li);
+  }
+
+  el.planDock.hidden = false;
+}
+
 // Session list rendering
 function renderSessionList() {
   el.sessionList.innerHTML = "";
@@ -292,10 +618,14 @@ function renderSessionList() {
   }
 
   for (const s of state.sessions) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `session-item${s.sessionId === state.currentSessionId ? " active" : ""}`;
-    btn.dataset.sessionId = s.sessionId;
+    const row = document.createElement("div");
+    row.className = `session-item${s.sessionId === state.currentSessionId ? " active" : ""}`;
+    row.dataset.sessionId = s.sessionId;
+    row.setAttribute("role", "listitem");
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "session-item-main";
 
     const top = document.createElement("div");
     top.className = "session-item-top";
@@ -321,13 +651,28 @@ function renderSessionList() {
       meta.appendChild(run);
     }
 
-    btn.appendChild(top);
-    btn.appendChild(meta);
-    btn.addEventListener("click", () => {
+    mainBtn.appendChild(top);
+    mainBtn.appendChild(meta);
+    mainBtn.addEventListener("click", () => {
       closeDrawer();
       selectSession(s.sessionId);
     });
-    el.sessionList.appendChild(btn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "session-delete-btn";
+    delBtn.title = "删除会话";
+    delBtn.setAttribute("aria-label", `删除会话：${s.title || "未命名对话"}`);
+    delBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+    delBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      deleteSessionItem(s);
+    });
+
+    row.appendChild(mainBtn);
+    row.appendChild(delBtn);
+    el.sessionList.appendChild(row);
   }
 }
 
@@ -357,6 +702,7 @@ function renderHeaderMeta() {
   el.sendBtn.hidden = running;
   el.stopBtn.hidden = !running;
   updateComposerDisabled();
+  renderQuotaSummary();
 }
 
 function updateComposerDisabled() {
@@ -443,6 +789,22 @@ function renderConfigSheet() {
 }
 
 // Messages rendering (incremental updates per item ID)
+function appendUserActions(wrap, messageId) {
+  if (wrap.querySelector(".msg-user-actions")) return;
+  const actions = document.createElement("div");
+  actions.className = "msg-user-actions";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-action-btn";
+  btn.title = "回溯到此处，清除之后跑偏的上下文";
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' +
+    "<span>回溯</span>";
+  btn.addEventListener("click", () => rewindToMessage(wrap.dataset.itemId || messageId));
+  actions.appendChild(btn);
+  wrap.appendChild(actions);
+}
+
 function buildItemElement(item) {
   const wrap = document.createElement("div");
   wrap.className = "msg-row";
@@ -480,6 +842,15 @@ function updateItemElement(wrap, item) {
       bubble.appendChild(textDiv);
     }
     bubble.dataset.rendered = "1";
+
+    if (item.id && item.id !== "__optimistic__" && !wrap.querySelector(".msg-user-actions")) {
+      appendUserActions(wrap, item.id);
+    }
+    return;
+  }
+
+  if (item.type === "divider") {
+    wrap.innerHTML = `<div class="msg-divider"><span>${escapeHtml(item.text || "")}</span></div>`;
     return;
   }
 
@@ -703,6 +1074,7 @@ async function selectSession(sessionId, { reload = false } = {}) {
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}${query}`);
     state.snapshot = data.snapshot;
     renderHeaderMeta();
+    renderPlan();
     renderAllMessages();
     renderPermissions();
   } catch (err) {
@@ -719,6 +1091,7 @@ async function createNewSession() {
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId);
     renderHeaderMeta();
+    renderPlan();
     renderAllMessages();
     renderPermissions();
     closeDrawer();
@@ -729,8 +1102,51 @@ async function createNewSession() {
   }
 }
 
+async function deleteSessionItem(session) {
+  if (!session?.sessionId) return;
+  if (session.running) {
+    showToast("该会话正在生成回复，请先停止后再删除");
+    return;
+  }
+  const preview = [session.title || "未命名对话", formatTime(session.updatedAt)].filter(Boolean).join(" · ");
+  const ok = await askConfirm({
+    title: "删除这个会话？",
+    description: "将永久删除该会话及其本地记录，无法恢复。",
+    preview,
+    confirmText: "确认删除",
+    danger: true,
+  });
+  if (!ok) return;
+
+  try {
+    state.deletingSessionId = session.sessionId;
+    await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, { method: "DELETE" });
+    const wasCurrent = state.currentSessionId === session.sessionId;
+    await refreshSessions();
+    if (wasCurrent) {
+      const next = state.sessions[0]?.sessionId;
+      if (next) {
+        await selectSession(next);
+      } else {
+        await createNewSession();
+      }
+    }
+    showToast("已删除会话");
+  } catch (err) {
+    showToast(`删除失败：${err.message}`);
+  } finally {
+    state.deletingSessionId = null;
+  }
+}
+
 async function forkCurrentSession() {
   if (!state.currentSessionId) return;
+  const ok = await askConfirm({
+    title: "分叉当前会话？",
+    description: "将从当前最新进度复制出一个独立分支会话（会话数 +1），原会话保留不变。",
+    confirmText: "确认分叉",
+  });
+  if (!ok) return;
   try {
     const data = await api(`/api/sessions/${encodeURIComponent(state.currentSessionId)}/fork`, {
       method: "POST",
@@ -739,14 +1155,59 @@ async function forkCurrentSession() {
     state.currentSessionId = data.snapshot.sessionId;
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
-    subscribeWs(state.currentSessionId);
+    subscribeWs(state.currentSessionId, { silent: true });
     renderHeaderMeta();
+    renderPlan();
     renderAllMessages();
     renderPermissions();
     await refreshSessions();
     showToast("已分叉出新会话");
   } catch (err) {
     showToast(`分叉失败：${err.message}`);
+  }
+}
+
+async function rewindToMessage(messageId) {
+  if (!state.currentSessionId || !messageId) return;
+  const msgs = state.snapshot?.messages || [];
+  const target = msgs.find((m) => m.id === messageId && m.type === "user");
+  const preview = target
+    ? [target.images?.length ? `[附带 ${target.images.length} 张图片]` : "", target.text || ""].filter(Boolean).join("\n")
+    : "";
+  const ok = await askConfirm({
+    title: "回溯到这条消息？",
+    description: "将保留这条消息之前的干净对话上下文并新建一个会话（会话数 +1），把这条消息填回输入框方便修改重发。磁盘文件不会自动回滚。",
+    preview,
+    confirmText: "确认回溯",
+  });
+  if (!ok) return;
+
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(state.currentSessionId)}/rewind`, {
+      method: "POST",
+      body: JSON.stringify({ messageId }),
+    });
+    state.snapshot = data.snapshot;
+    state.currentSessionId = data.snapshot.sessionId;
+    localStorage.setItem("agy_web_last_session", state.currentSessionId);
+    history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
+    subscribeWs(state.currentSessionId, { silent: true });
+    renderHeaderMeta();
+    renderPlan();
+    renderAllMessages();
+    renderPermissions();
+
+    // Restore the rewound message into the composer so the user can tweak and resend.
+    el.promptInput.value = data.draft?.text || "";
+    autoResizeInput();
+    state.attachments = Array.isArray(data.draft?.images) ? data.draft.images : [];
+    renderAttachments();
+
+    await refreshSessions();
+    showToast("已回溯到干净上下文");
+    el.promptInput.focus();
+  } catch (err) {
+    showToast(`回溯失败：${err.message}`);
   }
 }
 
@@ -1093,9 +1554,25 @@ function handleWsMessage(msg) {
     return;
   }
 
+  if (msg.type === "session_deleted") {
+    const deletedId = msg.sessionId;
+    if (deletedId && deletedId === state.deletingSessionId) return;
+    refreshSessions()
+      .then(() => {
+        if (deletedId && deletedId === state.currentSessionId) {
+          const next = state.sessions[0]?.sessionId;
+          if (next) selectSession(next);
+          else createNewSession();
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
   if (msg.type === "session_snapshot" && msg.snapshot?.sessionId === state.currentSessionId) {
     state.snapshot = msg.snapshot;
     renderHeaderMeta();
+    renderPlan();
     renderAllMessages();
     renderPermissions();
     return;
@@ -1138,6 +1615,7 @@ function handleWsMessage(msg) {
         bubble.classList.remove("optimistic");
         bubble.querySelector(".msg-upload-status")?.remove();
       }
+      appendUserActions(optNode, msg.userItem.id);
       const list = state.snapshot.messages;
       if (!list.some((m) => m.id === msg.userItem.id)) list.push(msg.userItem);
     } else {
@@ -1169,6 +1647,7 @@ function handleWsMessage(msg) {
       }
     }
     renderHeaderMeta();
+    fetchQuota({ force: false, silent: true });
     return;
   }
 
@@ -1200,6 +1679,10 @@ function handleWsMessage(msg) {
     if (Array.isArray(delta.availableCommands)) {
       state.snapshot.availableCommands = delta.availableCommands;
     }
+    if (Array.isArray(delta.plan)) {
+      state.snapshot.plan = delta.plan;
+      renderPlan();
+    }
   }
 }
 
@@ -1223,6 +1706,24 @@ el.reloadBtn.addEventListener("click", () => {
 el.configPill.addEventListener("click", openConfigSheet);
 el.closeSheetBtn.addEventListener("click", closeConfigSheet);
 el.configSheetBackdrop.addEventListener("click", closeConfigSheet);
+el.quotaBtn.addEventListener("click", openQuotaSheet);
+el.sidebarQuotaBtn.addEventListener("click", () => {
+  closeDrawer();
+  openQuotaSheet();
+});
+el.closeQuotaBtn.addEventListener("click", closeQuotaSheet);
+el.quotaSheetBackdrop.addEventListener("click", closeQuotaSheet);
+el.refreshQuotaBtn.addEventListener("click", () => fetchQuota({ force: true, silent: false }));
+el.confirmCancelBtn.addEventListener("click", () => closeConfirmModal(false));
+el.confirmBackdrop.addEventListener("click", () => closeConfirmModal(false));
+el.confirmOkBtn.addEventListener("click", () => closeConfirmModal(true));
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    if (activeConfirmResolver) closeConfirmModal(false);
+    else if (!el.quotaSheet.hidden) closeQuotaSheet();
+    else if (!el.configSheet.hidden) closeConfigSheet();
+  }
+});
 
 el.viewport.addEventListener("scroll", () => {
   state.autoScroll = isNearBottom();
@@ -1289,6 +1790,7 @@ document.addEventListener("visibilitychange", () => {
 async function boot() {
   initTheme();
   connectWs();
+  fetchQuota({ force: false, silent: true });
   try {
     await refreshSessions();
     const hashMatch = location.hash.match(/^#session=(.+)$/);

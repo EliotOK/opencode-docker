@@ -132,6 +132,8 @@ export function startAgyWeb(options = {}) {
     options.bridge ||
     new AcpBridge({
       command: options.acpCommand || ["agy", "acp"],
+      quotaCommand: options.quotaCommand,
+      cleanCommand: options.cleanCommand,
       cwd,
       brainRoot,
       agent: options.agent || "",
@@ -147,6 +149,7 @@ export function startAgyWeb(options = {}) {
         const subId = ws.data?.sessionId;
         const isGlobal =
           event.type === "sessions_changed" ||
+          event.type === "session_deleted" ||
           event.type === "bridge_status" ||
           event.type === "permission_request" ||
           event.type === "permission_resolved";
@@ -315,6 +318,12 @@ async function handleApi(req, url, bridge, defaultCwd, brainRoot, setCookie) {
     );
   }
 
+  if (pathname === "/api/quota" && method === "GET") {
+    const force = url.searchParams.get("refresh") === "1";
+    const quota = await bridge.getQuota({ force });
+    return jsonResponse({ quota }, { setCookie });
+  }
+
   if (pathname === "/api/sessions" && method === "GET") {
     const sessions = await bridge.listSessions();
     return jsonResponse({ sessions, agentInfo: bridge.agentInfo, cwd: defaultCwd }, { setCookie });
@@ -332,7 +341,7 @@ async function handleApi(req, url, bridge, defaultCwd, brainRoot, setCookie) {
     return jsonResponse({ snapshot }, { status: 201, setCookie });
   }
 
-  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|config|prompt|cancel))?$/);
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|rewind|config|prompt|cancel))?$/);
   if (sessionMatch) {
     const sessionId = decodeURIComponent(sessionMatch[1]);
     const action = sessionMatch[2] || "";
@@ -342,9 +351,23 @@ async function handleApi(req, url, bridge, defaultCwd, brainRoot, setCookie) {
       const snapshot = await bridge.loadSession(sessionId, { forceReload });
       return jsonResponse({ snapshot }, { setCookie });
     }
+    if (!action && method === "DELETE") {
+      const result = await bridge.deleteSession(sessionId);
+      return jsonResponse(result, { setCookie });
+    }
     if (action === "fork" && method === "POST") {
       const snapshot = await bridge.forkSession(sessionId);
       return jsonResponse({ snapshot }, { status: 201, setCookie });
+    }
+    if (action === "rewind" && method === "POST") {
+      const body = await readJsonBody(req);
+      if (typeof body?.messageId !== "string" || !body.messageId.trim()) {
+        const err = new Error("缺少要回溯的 messageId。");
+        err.status = 400;
+        throw err;
+      }
+      const result = await bridge.rewindSession(sessionId, body.messageId.trim());
+      return jsonResponse(result, { status: 201, setCookie });
     }
     if (action === "config" && method === "POST") {
       const body = await readJsonBody(req);

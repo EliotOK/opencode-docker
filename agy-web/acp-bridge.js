@@ -4,6 +4,119 @@ import os from "node:os";
 import path from "node:path";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const QUOTA_CACHE_TTL_MS = 30_000;
+const REWIND_CTX_START = "<!-- agy-web-rewind-context -->";
+const REWIND_CTX_END = "<!-- /agy-web-rewind-context -->";
+const MAX_REWIND_CONTEXT_CHARS = 24_000;
+
+async function runSubcommand(cmd, { cwd, env, timeoutMs = 20_000 } = {}) {
+  const proc = Bun.spawn(cmd, {
+    cwd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+        timedOut = true;
+        try {
+          proc.kill();
+        } catch {
+          // Ignore kill errors.
+        }
+      }, timeoutMs)
+    : null;
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      const err = new Error(`命令执行超时：${cmd[0]}`);
+      err.status = 504;
+      throw err;
+    }
+    return { stdout, stderr, exitCode };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function normalizeQuotaPayload(raw) {
+  const data = raw?.command?.data || raw?.data || raw;
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+  return {
+    description: typeof data?.description === "string" ? data.description : "",
+    fetchedAt: new Date().toISOString(),
+    groups: groups.map((g) => ({
+      name: String(g?.name || "Model Group"),
+      description: typeof g?.description === "string" ? g.description : "",
+      buckets: (Array.isArray(g?.buckets) ? g.buckets : []).map((b) => {
+        const frac = Number(b?.remaining_fraction ?? b?.remainingFraction);
+        const clamped = Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : null;
+        const rawReset = typeof b?.reset_time === "string" ? b.reset_time : (typeof b?.resetTime === "string" ? b.resetTime : "");
+        const parsedReset = rawReset ? Date.parse(rawReset) : NaN;
+        const resetTime = Number.isFinite(parsedReset) && parsedReset > 0 ? rawReset : null;
+        return {
+          id: String(b?.id || ""),
+          name: String(b?.name || b?.window || "Limit"),
+          description: typeof b?.description === "string" ? b.description : "",
+          window: String(b?.window || ""),
+          remainingFraction: clamped,
+          remainingPercent: clamped !== null ? Math.round(clamped * 100) : null,
+          resetTime,
+        };
+      }),
+    })),
+  };
+}
+
+function stripRewindContextWrapper(text) {
+  if (typeof text !== "string") return "";
+  const start = text.indexOf(REWIND_CTX_START);
+  const end = text.indexOf(REWIND_CTX_END);
+  if (start === 0 && end > start) {
+    return text.slice(end + REWIND_CTX_END.length).replace(/^\s+/, "");
+  }
+  return text;
+}
+
+function buildRewindContext(priorMessages) {
+  const turns = [];
+  for (const m of priorMessages) {
+    if (m.type === "user") {
+      const parts = [];
+      if (Array.isArray(m.images) && m.images.length) {
+        parts.push(`[附带 ${m.images.length} 张图片]`);
+      }
+      if (m.text?.trim()) parts.push(m.text.trim());
+      if (parts.length) turns.push(`User:\n${parts.join("\n")}`);
+    } else if (m.type === "assistant" && m.text?.trim()) {
+      turns.push(`Assistant:\n${m.text.trim()}`);
+    }
+  }
+  if (!turns.length) return "";
+
+  // Keep the most recent turns within budget if history is very long.
+  const kept = [];
+  let total = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const chunk = turns[i];
+    if (total + chunk.length > MAX_REWIND_CONTEXT_CHARS && kept.length > 0) break;
+    kept.unshift(chunk);
+    total += chunk.length + 2;
+  }
+
+  return (
+    `${REWIND_CTX_START}\n` +
+    `以下是回溯节点之前的对话历史（之后的错误或跑偏轮次已被清除，请仅基于以下历史继续对话）：\n\n` +
+    `${kept.join("\n\n---\n\n")}\n` +
+    `${REWIND_CTX_END}\n\n`
+  );
+}
 
 function guessImageMime(filename) {
   const ext = path.extname(filename).toLowerCase();
@@ -147,6 +260,8 @@ function finalizeStreamingItems(messages) {
 export class AcpBridge {
   constructor(options = {}) {
     this.command = options.command || ["agy", "acp"];
+    this.quotaCommand = options.quotaCommand || ["agy", "usage", "--json"];
+    this.cleanCommand = options.cleanCommand || ["agy", "conversations", "clean", "--yes"];
     this.cwd = options.cwd || process.cwd();
     this.brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
     this.agent = options.agent || "";
@@ -167,6 +282,9 @@ export class AcpBridge {
     this.pendingPermissions = new Map();
     this.listeners = new Set();
     this.stderrTail = [];
+    this._quotaCache = null;
+    this._quotaCachedAt = 0;
+    this._quotaPromise = null;
   }
 
   subscribe(listener) {
@@ -438,6 +556,7 @@ export class AcpBridge {
         messages: [],
         toolIndex: new Map(),
         pendingPermissions: [],
+        pendingRewindContext: "",
         lastSentUserText: null,
         lastSentUserAt: 0,
       };
@@ -471,7 +590,7 @@ export class AcpBridge {
     } else if (kind === "plan") {
       state.plan = Array.isArray(update.entries) ? update.entries : [];
     } else if (kind === "user_message_chunk") {
-      const text = extractText(update.content);
+      const text = stripRewindContextWrapper(extractText(update.content));
       const image = normalizeImage(update.content);
       // Avoid duplicating a live prompt we already inserted optimistically.
       const recentlySent =
@@ -710,6 +829,193 @@ export class AcpBridge {
     return snap;
   }
 
+  async deleteSession(sessionId) {
+    if (typeof sessionId !== "string" || !/^[\w-]+$/.test(sessionId)) {
+      const err = new Error("非法的会话 ID。");
+      err.status = 400;
+      throw err;
+    }
+    await this.ensureStarted();
+    const existing = this.sessions.get(sessionId);
+    if (existing?.running) {
+      const err = new Error("该会话正在生成回复，请先停止后再删除。");
+      err.status = 409;
+      throw err;
+    }
+
+    // Cancel any pending permissions tied to this session and close it in ACP.
+    for (const [reqId, perm] of this.pendingPermissions.entries()) {
+      if (perm.sessionId === sessionId) {
+        this.respondPermission(reqId, { cancelled: true });
+      }
+    }
+    if (existing?.loaded) {
+      try {
+        await this.rpc("session/close", { sessionId }, 5000);
+      } catch {
+        // Ignore close errors before cleaning persisted state.
+      }
+    }
+    this.sessions.delete(sessionId);
+
+    const { stdout, stderr, exitCode } = await runSubcommand([...this.cleanCommand, sessionId], {
+      cwd: this.cwd,
+      env: this.env,
+      timeoutMs: 20_000,
+    });
+    if (exitCode !== 0) {
+      const detail = (stderr || stdout || "").trim();
+      const notFoundOnDisk = /not found/i.test(detail);
+      if (!notFoundOnDisk) {
+        const err = new Error(`删除会话失败${detail ? `：${detail}` : ""}`);
+        err.status = 500;
+        throw err;
+      }
+      // Empty brand-new sessions may not be flushed to disk yet; verify it is gone from ACP list.
+      const remaining = await this.listSessions();
+      if (remaining.some((s) => s.sessionId === sessionId)) {
+        const err = new Error(`删除会话失败：${detail || "会话仍在列表中"}`);
+        err.status = 500;
+        throw err;
+      }
+    }
+
+    this.emit({ type: "session_deleted", sessionId });
+    this.emit({ type: "sessions_changed" });
+    return { ok: true, sessionId };
+  }
+
+  async getQuota({ force = false } = {}) {
+    if (!force && this._quotaCache && Date.now() - this._quotaCachedAt < QUOTA_CACHE_TTL_MS) {
+      return this._quotaCache;
+    }
+    if (!force && this._quotaPromise) return this._quotaPromise;
+
+    const task = (async () => {
+      const { stdout, stderr, exitCode } = await runSubcommand(this.quotaCommand, {
+        cwd: this.cwd,
+        env: this.env,
+        timeoutMs: 20_000,
+      });
+      if (exitCode !== 0) {
+        const detail = (stderr || stdout || "").trim();
+        const err = new Error(`查询额度失败${detail ? `：${detail}` : ""}`);
+        err.status = 502;
+        throw err;
+      }
+      const trimmed = stdout.trim();
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        const firstBrace = trimmed.indexOf("{");
+        const lastBrace = trimmed.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+        } else {
+          const err = new Error("无法解析额度查询结果。");
+          err.status = 502;
+          throw err;
+        }
+      }
+      const normalized = normalizeQuotaPayload(parsed);
+      this._quotaCache = normalized;
+      this._quotaCachedAt = Date.now();
+      return normalized;
+    })().finally(() => {
+      if (this._quotaPromise === task) this._quotaPromise = null;
+    });
+
+    this._quotaPromise = task;
+    return task;
+  }
+
+  async rewindSession(sessionId, messageId) {
+    await this.ensureStarted();
+    const source = this._getOrCreateSession(sessionId);
+    if (!source.loaded) await this.loadSession(sessionId);
+
+    const targetIdx = source.messages.findIndex((m) => m.id === messageId && m.type === "user");
+    if (targetIdx < 0) {
+      const err = new Error("未找到要回溯的用户消息。");
+      err.status = 404;
+      throw err;
+    }
+
+    const targetMsg = source.messages[targetIdx];
+    const priorMessages = source.messages.slice(0, targetIdx);
+    const sourceConfigs = Array.isArray(source.configOptions) ? source.configOptions : [];
+    const targetCwd = source.cwd || this.cwd;
+
+    // Create a clean new ACP session so discarded turns never pollute LLM context.
+    const created = await this.createSession(targetCwd);
+    const newState = this.sessions.get(created.sessionId);
+
+    // Carry over model, thinking level, and permission mode from the source session.
+    for (const srcOpt of sourceConfigs) {
+      if (!srcOpt?.id || typeof srcOpt.currentValue !== "string") continue;
+      const curOpt = newState.configOptions.find((o) => o.id === srcOpt.id);
+      if (curOpt && curOpt.currentValue !== srcOpt.currentValue) {
+        try {
+          await this.setConfig(newState.sessionId, srcOpt.id, srcOpt.currentValue);
+        } catch {
+          // Ignore unsupported config option transitions.
+        }
+      }
+    }
+
+    const rewindContext = buildRewindContext(priorMessages);
+    newState.pendingRewindContext = rewindContext;
+    newState.title = source.title ? `${source.title} (回溯)` : "回溯对话";
+
+    // Preserve visual prior timeline + a clean divider so the user sees retained context.
+    const previewMessages = priorMessages
+      .filter((m) => m.type === "user" || m.type === "assistant" || m.type === "divider")
+      .map((m) => ({
+        ...m,
+        id: crypto.randomUUID(),
+        streaming: false,
+      }));
+    if (previewMessages.length > 0) {
+      previewMessages.push({
+        id: crypto.randomUUID(),
+        type: "divider",
+        text: "已回溯至此 · 后续内容已清除，将在下一条消息延续上方上下文",
+        timestamp: new Date().toISOString(),
+      });
+    }
+    newState.messages = previewMessages;
+
+    // Prepare draft text & images so the user can edit or resend the rewound turn immediately.
+    const draftImages = [];
+    for (const img of Array.isArray(targetMsg.images) ? targetMsg.images : []) {
+      if (img?.data) {
+        draftImages.push({ mimeType: img.mimeType || "image/png", data: img.data, name: img.filename || "image" });
+      } else if (img?.filename && /^[\w-]+$/.test(sessionId) && /^[\w.-]+$/.test(img.filename)) {
+        try {
+          const fp = path.join(this.brainRoot, sessionId, ".user_uploaded", img.filename);
+          const buf = fs.readFileSync(fp);
+          draftImages.push({
+            mimeType: img.mimeType || guessImageMime(img.filename),
+            data: buf.toString("base64"),
+            name: img.filename,
+          });
+        } catch {
+          // Skip missing media file on disk.
+        }
+      }
+    }
+
+    this.emit({ type: "sessions_changed" });
+    return {
+      snapshot: this.snapshot(newState),
+      draft: {
+        text: targetMsg.text || "",
+        images: draftImages,
+      },
+    };
+  }
+
   async setConfig(sessionId, configId, value) {
     await this.ensureStarted();
     const state = this._getOrCreateSession(sessionId);
@@ -747,14 +1053,19 @@ export class AcpBridge {
       }
     }
     const cleanText = typeof text === "string" ? text : "";
-    if (cleanText.trim().length > 0) {
-      blocks.push({ type: "text", text: cleanText });
+    const rewindPrefix = state.pendingRewindContext || "";
+    const promptText = rewindPrefix
+      ? `${rewindPrefix}${cleanText.trim() ? cleanText : "(见附带图片)"}`
+      : cleanText;
+    if (promptText.trim().length > 0) {
+      blocks.push({ type: "text", text: promptText });
     }
     if (blocks.length === 0) {
       const err = new Error("消息内容不能为空。");
       err.status = 400;
       throw err;
     }
+    if (rewindPrefix) state.pendingRewindContext = "";
 
     finalizeStreamingItems(state.messages);
     const userItem = {
