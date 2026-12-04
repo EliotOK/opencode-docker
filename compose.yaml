@@ -26,6 +26,9 @@ services:
       MEMORY_ROOT: "${MEMORY_ROOT:-/home/bun/workspace}"
       MEMORY_BACKEND: "${MEMORY_BACKEND:-sqlite}"
       OPENCODE_AGY_MEMORY_SPACE: "${OPENCODE_AGY_MEMORY_SPACE:-both}"
+      OPENCODE_AGY_WEB: "${OPENCODE_AGY_WEB:-1}"
+      OPENCODE_AGY_WEB_PORT: "${OPENCODE_AGY_WEB_PORT:-14098}"
+      OPENCODE_AGY_WEB_HOST: "${OPENCODE_AGY_WEB_HOST:-${OPENCODE_BIND_ADDRESS:-0.0.0.0}}"
       PATH: "${OPENCODE_HOME:-/home/bun}/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
     command:
       - sh
@@ -111,6 +114,14 @@ services:
           done
           mkdir -p "$$HOME/.config/fish/conf.d"
           printf 'fish_add_path -g "%s/.local/bin"\n' "$$HOME" > "$$HOME/.config/fish/conf.d/agy.fish"
+          agy_web_script="$${OPENCODE_AGY_WEB_SCRIPT:-/home/bun/workspace/agy-web/server.js}"
+          if [ "$${OPENCODE_AGY_WEB:-0}" = "1" ] && [ -x "$$agy_bin/agy" ] && [ -f "$$agy_web_script" ] && command -v bun >/dev/null 2>&1; then
+            bun "$$agy_web_script" \
+              --host "$${OPENCODE_AGY_WEB_HOST:-$$1}" \
+              --port "$${OPENCODE_AGY_WEB_PORT:-14098}" \
+              --cwd "$${OPENCODE_WORKING_DIR:-/home/bun/workspace}" \
+              >> "$$agy_root/agy-web.log" 2>&1 &
+          fi
         fi
         exec opencode serve --hostname "$$1" --port "$$2"
       - opencode-start

@@ -1,0 +1,867 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+
+function guessImageMime(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".png") return "image/png";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".webp") return "image/webp";
+  return "image/png";
+}
+
+function parseTranscriptUserTurns(brainRoot, sessionId) {
+  if (!brainRoot || !/^[\w-]+$/.test(sessionId)) return [];
+  const transcriptPath = path.join(brainRoot, sessionId, ".system_generated", "logs", "transcript.jsonl");
+  if (!fs.existsSync(transcriptPath)) return [];
+  let raw;
+  try {
+    raw = fs.readFileSync(transcriptPath, "utf8");
+  } catch {
+    return [];
+  }
+  const turns = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry?.type !== "USER_INPUT" || typeof entry.content !== "string") continue;
+    const reqMatch = entry.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+    const text = reqMatch ? reqMatch[1].trim() : "";
+    const mediaRegex = /\/\.user_uploaded\/([\w.-]+)/g;
+    const files = [];
+    let m;
+    while ((m = mediaRegex.exec(entry.content)) !== null) {
+      files.push(m[1]);
+    }
+    turns.push({
+      stepIndex: entry.step_index ?? turns.length,
+      createdAt: entry.created_at || new Date().toISOString(),
+      text,
+      files,
+    });
+  }
+  return turns;
+}
+
+export function hydrateMessagesWithTranscriptImages(messages, brainRoot, sessionId) {
+  const turns = parseTranscriptUserTurns(brainRoot, sessionId);
+  if (!turns.some((t) => t.files.length > 0)) return messages;
+
+  const toMediaImages = (files) =>
+    files.map((filename) => ({
+      url: `/api/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(filename)}`,
+      mimeType: guessImageMime(filename),
+      filename,
+    }));
+
+  // Map transcript turns onto replayed user messages in order, inserting synthetic
+  // user bubbles for image-only turns that ACP session/load does not emit.
+  const out = [...messages];
+  let searchFrom = 0;
+
+  for (const turn of turns) {
+    if (turn.text) {
+      let foundIdx = -1;
+      for (let i = searchFrom; i < out.length; i++) {
+        if (out[i].type === "user" && (out[i].text || "").trim() === turn.text) {
+          foundIdx = i;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        if (turn.files.length && (!out[foundIdx].images || out[foundIdx].images.length === 0)) {
+          out[foundIdx] = { ...out[foundIdx], images: toMediaImages(turn.files) };
+        }
+        searchFrom = foundIdx + 1;
+      }
+    } else if (turn.files.length > 0) {
+      // Advance past the previous turn's assistant reply before inserting image-only user bubble.
+      let insertAt = searchFrom;
+      let sawAssistant = false;
+      while (insertAt < out.length) {
+        const cur = out[insertAt];
+        if (cur.type === "user") break;
+        if (cur.type === "assistant") {
+          sawAssistant = true;
+          insertAt++;
+          break;
+        }
+        insertAt++;
+      }
+      if (!sawAssistant) insertAt = searchFrom;
+      const synthetic = {
+        id: `media-step-${turn.stepIndex}`,
+        type: "user",
+        text: "",
+        images: toMediaImages(turn.files),
+        streaming: false,
+        timestamp: turn.createdAt,
+      };
+      out.splice(insertAt, 0, synthetic);
+      searchFrom = insertAt + 1;
+    }
+  }
+
+  return out;
+}
+
+function extractText(content) {
+  if (!content) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map(extractText).filter(Boolean).join("\n");
+  }
+  if (typeof content === "object") {
+    if (typeof content.text === "string") return content.text;
+    if (content.content) return extractText(content.content);
+  }
+  return "";
+}
+
+function normalizeImage(content) {
+  if (!content || typeof content !== "object") return null;
+  if (content.type === "image" && typeof content.data === "string") {
+    return {
+      mimeType: content.mimeType || "image/png",
+      data: content.data,
+    };
+  }
+  return null;
+}
+
+function finalizeStreamingItems(messages) {
+  for (const item of messages) {
+    if (item.streaming) item.streaming = false;
+  }
+}
+
+export class AcpBridge {
+  constructor(options = {}) {
+    this.command = options.command || ["agy", "acp"];
+    this.cwd = options.cwd || process.cwd();
+    this.brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+    this.agent = options.agent || "";
+    this.extraArgs = options.extraArgs || [];
+    this.env = options.env || process.env;
+    this.rpcTimeoutMs = options.rpcTimeoutMs || DEFAULT_RPC_TIMEOUT_MS;
+
+    this.proc = null;
+    this.initPromise = null;
+    this.agentInfo = null;
+    this.capabilities = null;
+    this.connected = false;
+    this.stopped = false;
+    this.nextId = 1;
+
+    this.pending = new Map();
+    this.sessions = new Map();
+    this.pendingPermissions = new Map();
+    this.listeners = new Set();
+    this.stderrTail = [];
+  }
+
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  emit(event) {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Keep bridge healthy if a listener fails.
+      }
+    }
+  }
+
+  buildCommand() {
+    const cmd = [...this.command];
+    if (this.agent && !cmd.includes("--agent")) {
+      cmd.push("--agent", this.agent);
+    }
+    if (this.extraArgs.length) {
+      cmd.push(...this.extraArgs);
+    }
+    return cmd;
+  }
+
+  async ensureStarted() {
+    if (this.stopped) throw new Error("ACP bridge has been stopped.");
+    if (this.connected && this.proc) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      const cmd = this.buildCommand();
+      const proc = Bun.spawn(cmd, {
+        cwd: this.cwd,
+        env: this.env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      this.proc = proc;
+      this.stderrTail = [];
+
+      this._pumpStdout(proc);
+      this._pumpStderr(proc);
+      proc.exited.then((code) => this._handleExit(proc, code));
+
+      const result = await this.rpc("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: "agy-web", version: "0.1.0" },
+      });
+
+      this.agentInfo = result?.agentInfo || { name: "Antigravity ACP", version: "unknown" };
+      this.capabilities = result?.agentCapabilities || {};
+      this.connected = true;
+      this.emit({ type: "bridge_status", connected: true, agentInfo: this.agentInfo });
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
+  }
+
+  _sendRaw(payload) {
+    if (!this.proc?.stdin) throw new Error("ACP process is not running.");
+    this.proc.stdin.write(JSON.stringify(payload) + "\n");
+    this.proc.stdin.flush();
+  }
+
+  rpc(method, params = {}, timeoutMs = this.rpcTimeoutMs) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`ACP RPC timeout for ${method}`));
+        }, timeoutMs);
+      }
+      this.pending.set(id, {
+        method,
+        resolve: (val) => {
+          if (timer) clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          if (timer) clearTimeout(timer);
+          reject(err);
+        },
+      });
+      try {
+        this._sendRaw({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  notify(method, params = {}) {
+    this._sendRaw({ jsonrpc: "2.0", method, params });
+  }
+
+  async _pumpStdout(proc) {
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          let msg;
+          try {
+            msg = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          this._handleMessage(msg);
+        }
+      }
+    } catch {
+      // Process closed.
+    }
+  }
+
+  async _pumpStderr(proc) {
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          this.stderrTail.push(line);
+          if (this.stderrTail.length > 40) this.stderrTail.shift();
+        }
+      }
+    } catch {
+      // Ignore closed stream.
+    }
+  }
+
+  _handleExit(proc, code) {
+    if (this.proc !== proc) return;
+    this.proc = null;
+    this.connected = false;
+    const detail = this.stderrTail.slice(-5).join(" | ");
+    const err = new Error(`ACP process exited (${code})${detail ? `: ${detail}` : ""}`);
+    for (const entry of this.pending.values()) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+    for (const perm of this.pendingPermissions.values()) {
+      this.emit({ type: "permission_resolved", sessionId: perm.sessionId, requestId: perm.requestId, cancelled: true });
+    }
+    this.pendingPermissions.clear();
+    for (const state of this.sessions.values()) {
+      state.loaded = false;
+      state.running = false;
+      state.pendingPermissions = [];
+      finalizeStreamingItems(state.messages);
+    }
+    this.emit({ type: "bridge_status", connected: false, error: err.message });
+  }
+
+  _handleMessage(msg) {
+    if (msg.id !== undefined && !msg.method) {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        const e = new Error(msg.error.message || `ACP error (${msg.error.code})`);
+        e.code = msg.error.code;
+        e.data = msg.error.data;
+        entry.reject(e);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.id !== undefined && msg.method) {
+      this._handleServerRequest(msg);
+      return;
+    }
+
+    if (msg.method === "session/update" && msg.params?.sessionId && msg.params?.update) {
+      this._handleSessionUpdate(msg.params.sessionId, msg.params.update);
+    }
+  }
+
+  _handleServerRequest(msg) {
+    if (msg.method === "session/request_permission") {
+      const params = msg.params || {};
+      const sessionId = params.sessionId || "";
+      const state = this._getOrCreateSession(sessionId);
+      const requestId = crypto.randomUUID();
+      const perm = {
+        requestId,
+        rpcId: msg.id,
+        sessionId,
+        toolCall: params.toolCall || {},
+        options: Array.isArray(params.options) ? params.options : [],
+        createdAt: new Date().toISOString(),
+      };
+      this.pendingPermissions.set(requestId, perm);
+      state.pendingPermissions.push(this._publicPermission(perm));
+      this.emit({
+        type: "permission_request",
+        sessionId,
+        permission: this._publicPermission(perm),
+      });
+      this.emit({ type: "sessions_changed" });
+      return;
+    }
+
+    // Respond cleanly to unsupported server->client requests so ACP never stalls.
+    try {
+      this._sendRaw({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+      });
+    } catch {
+      // Ignore if process already closed.
+    }
+  }
+
+  _publicPermission(perm) {
+    return {
+      requestId: perm.requestId,
+      sessionId: perm.sessionId,
+      toolCall: perm.toolCall,
+      options: perm.options,
+      createdAt: perm.createdAt,
+    };
+  }
+
+  _getOrCreateSession(sessionId) {
+    let state = this.sessions.get(sessionId);
+    if (!state) {
+      state = {
+        sessionId,
+        cwd: this.cwd,
+        title: "",
+        updatedAt: new Date().toISOString(),
+        loaded: false,
+        replaying: false,
+        running: false,
+        configOptions: [],
+        availableCommands: [],
+        usage: null,
+        plan: [],
+        messages: [],
+        toolIndex: new Map(),
+        pendingPermissions: [],
+        lastSentUserText: null,
+        lastSentUserAt: 0,
+      };
+      this.sessions.set(sessionId, state);
+    }
+    return state;
+  }
+
+  _handleSessionUpdate(sessionId, update) {
+    const state = this._getOrCreateSession(sessionId);
+    const kind = update.sessionUpdate;
+    state.updatedAt = new Date().toISOString();
+
+    if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      state.configOptions = update.configOptions;
+    } else if (kind === "current_mode_update" && update.currentModeId) {
+      const modeOpt = state.configOptions.find((o) => o.id === "mode");
+      if (modeOpt) modeOpt.currentValue = update.currentModeId;
+    } else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+      state.availableCommands = update.availableCommands;
+    } else if (kind === "usage_update") {
+      state.usage = {
+        used: Number(update.used || 0),
+        size: Number(update.size || 0),
+      };
+    } else if (kind === "session_info_update") {
+      if (typeof update.title === "string") {
+        state.title = update.title;
+        if (!state.replaying) this.emit({ type: "sessions_changed" });
+      }
+    } else if (kind === "plan") {
+      state.plan = Array.isArray(update.entries) ? update.entries : [];
+    } else if (kind === "user_message_chunk") {
+      const text = extractText(update.content);
+      const image = normalizeImage(update.content);
+      // Avoid duplicating a live prompt we already inserted optimistically.
+      const recentlySent =
+        !state.replaying &&
+        state.lastSentUserText !== null &&
+        Date.now() - state.lastSentUserAt < 5000 &&
+        text === state.lastSentUserText;
+      if (recentlySent) {
+        state.lastSentUserText = null;
+      } else {
+        this._appendTextOrImage(state, "user", text, image);
+      }
+    } else if (kind === "agent_thought_chunk") {
+      const text = extractText(update.content);
+      if (text) this._appendTextOrImage(state, "thought", text, null);
+    } else if (kind === "agent_message_chunk") {
+      const text = extractText(update.content);
+      const image = normalizeImage(update.content);
+      if (text || image) this._appendTextOrImage(state, "assistant", text, image);
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      this._upsertToolCall(state, update);
+    }
+
+    if (!state.replaying) {
+      this.emit({
+        type: "session_update",
+        sessionId,
+        update,
+        snapshotDelta: this._buildDelta(state, update),
+      });
+    }
+  }
+
+  _appendTextOrImage(state, type, text, image) {
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.type === type && last.streaming) {
+      if (text) last.text += text;
+      if (image) {
+        last.images = last.images || [];
+        last.images.push(image);
+      }
+      return last;
+    }
+    finalizeStreamingItems(state.messages);
+    const item = {
+      id: crypto.randomUUID(),
+      type,
+      text: text || "",
+      images: image ? [image] : [],
+      streaming: true,
+      timestamp: new Date().toISOString(),
+    };
+    state.messages.push(item);
+    return item;
+  }
+
+  _upsertToolCall(state, update) {
+    finalizeStreamingItems(state.messages);
+    const toolCallId = update.toolCallId || crypto.randomUUID();
+    let item = state.toolIndex.get(toolCallId);
+    const outputText =
+      typeof update.rawOutput === "string"
+        ? update.rawOutput
+        : update.rawOutput !== undefined
+          ? JSON.stringify(update.rawOutput, null, 2)
+          : extractText(update.content);
+
+    if (!item) {
+      item = {
+        id: toolCallId,
+        type: "tool",
+        toolCallId,
+        name: update.name || "",
+        title: update.title || update.name || "Tool call",
+        kind: update.kind || "other",
+        status: update.status || "in_progress",
+        args: update.args ?? update.rawInput ?? null,
+        output: outputText || "",
+        locations: Array.isArray(update.locations) ? update.locations : [],
+        timestamp: new Date().toISOString(),
+      };
+      state.toolIndex.set(toolCallId, item);
+      state.messages.push(item);
+    } else {
+      if (update.name) item.name = update.name;
+      if (update.title) item.title = update.title;
+      if (update.kind) item.kind = update.kind;
+      if (update.status) item.status = update.status;
+      if (update.args !== undefined) item.args = update.args;
+      else if (update.rawInput !== undefined) item.args = update.rawInput;
+      if (outputText) item.output = outputText;
+      if (Array.isArray(update.locations)) item.locations = update.locations;
+    }
+    return item;
+  }
+
+  _buildDelta(state, update) {
+    const kind = update.sessionUpdate;
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      return { item: state.toolIndex.get(update.toolCallId) || null };
+    }
+    if (
+      kind === "agent_message_chunk" ||
+      kind === "agent_thought_chunk" ||
+      kind === "user_message_chunk"
+    ) {
+      return { item: state.messages[state.messages.length - 1] || null };
+    }
+    if (kind === "config_option_update" || kind === "current_mode_update") {
+      return { configOptions: state.configOptions };
+    }
+    if (kind === "usage_update") {
+      return { usage: state.usage };
+    }
+    if (kind === "session_info_update") {
+      return { title: state.title };
+    }
+    if (kind === "available_commands_update") {
+      return { availableCommands: state.availableCommands };
+    }
+    if (kind === "plan") {
+      return { plan: state.plan };
+    }
+    return {};
+  }
+
+  snapshot(state) {
+    return {
+      sessionId: state.sessionId,
+      cwd: state.cwd,
+      title: state.title || "新对话",
+      updatedAt: state.updatedAt,
+      running: state.running,
+      configOptions: state.configOptions,
+      availableCommands: state.availableCommands,
+      usage: state.usage,
+      plan: state.plan,
+      messages: state.messages,
+      pendingPermissions: state.pendingPermissions,
+    };
+  }
+
+  async listSessions() {
+    await this.ensureStarted();
+    const res = await this.rpc("session/list", { cwd: this.cwd });
+    const raw = Array.isArray(res?.sessions) ? res.sessions : [];
+    const byId = new Map();
+
+    for (const s of raw) {
+      const cached = this.sessions.get(s.sessionId);
+      byId.set(s.sessionId, {
+        sessionId: s.sessionId,
+        cwd: s.cwd || this.cwd,
+        title: (cached?.title || s.title || "未命名对话").trim(),
+        updatedAt: cached?.updatedAt && cached.updatedAt > (s.updatedAt || "") ? cached.updatedAt : s.updatedAt || "",
+        running: Boolean(cached?.running),
+        pendingPermissionsCount: cached?.pendingPermissions?.length || 0,
+      });
+    }
+
+    for (const [id, cached] of this.sessions.entries()) {
+      if (!byId.has(id) && cached.loaded) {
+        byId.set(id, {
+          sessionId: id,
+          cwd: cached.cwd,
+          title: (cached.title || "新对话").trim(),
+          updatedAt: cached.updatedAt,
+          running: cached.running,
+          pendingPermissionsCount: cached.pendingPermissions.length,
+        });
+      }
+    }
+
+    return [...byId.values()].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+  }
+
+  async createSession(cwd = this.cwd) {
+    await this.ensureStarted();
+    const res = await this.rpc("session/new", { cwd, mcpServers: [] });
+    const sessionId = res?.sessionId;
+    if (!sessionId) throw new Error("ACP did not return a sessionId.");
+
+    const state = this._getOrCreateSession(sessionId);
+    state.cwd = cwd;
+    state.loaded = true;
+    state.replaying = false;
+    state.messages = [];
+    state.toolIndex = new Map();
+    if (Array.isArray(res.configOptions)) state.configOptions = res.configOptions;
+    this.emit({ type: "sessions_changed" });
+    return this.snapshot(state);
+  }
+
+  async loadSession(sessionId, { forceReload = false } = {}) {
+    await this.ensureStarted();
+    const existing = this.sessions.get(sessionId);
+    if (existing?.loaded && (!forceReload || existing.running)) {
+      return this.snapshot(existing);
+    }
+
+    if (existing?.loaded && forceReload && !existing.running) {
+      try {
+        await this.rpc("session/close", { sessionId }, 5000);
+      } catch {
+        // Ignore close errors before reload.
+      }
+      existing.loaded = false;
+    }
+
+    const state = this._getOrCreateSession(sessionId);
+    state.messages = [];
+    state.toolIndex = new Map();
+    state.plan = [];
+    state.replaying = true;
+
+    try {
+      const res = await this.rpc("session/load", { sessionId, cwd: state.cwd || this.cwd, mcpServers: [] }, 45_000);
+      if (Array.isArray(res?.configOptions)) state.configOptions = res.configOptions;
+      state.loaded = true;
+    } finally {
+      state.replaying = false;
+      finalizeStreamingItems(state.messages);
+      state.messages = hydrateMessagesWithTranscriptImages(state.messages, this.brainRoot, sessionId);
+    }
+
+    return this.snapshot(state);
+  }
+
+  async forkSession(sessionId) {
+    await this.ensureStarted();
+    const res = await this.rpc("session/fork", { sessionId, cwd: this.cwd, mcpServers: [] });
+    const newId = res?.sessionId;
+    if (!newId) throw new Error("ACP fork did not return a sessionId.");
+    const snap = await this.loadSession(newId, { forceReload: true });
+    this.emit({ type: "sessions_changed" });
+    return snap;
+  }
+
+  async setConfig(sessionId, configId, value) {
+    await this.ensureStarted();
+    const state = this._getOrCreateSession(sessionId);
+    if (!state.loaded) await this.loadSession(sessionId);
+    const res = await this.rpc("session/set_config_option", { sessionId, configId, value });
+    if (Array.isArray(res?.configOptions)) {
+      state.configOptions = res.configOptions;
+    }
+    this.emit({
+      type: "session_update",
+      sessionId,
+      update: { sessionUpdate: "config_option_update", configOptions: state.configOptions },
+      snapshotDelta: { configOptions: state.configOptions },
+    });
+    return state.configOptions;
+  }
+
+  async startPrompt(sessionId, { text = "", images = [] } = {}) {
+    await this.ensureStarted();
+    const state = this._getOrCreateSession(sessionId);
+    if (!state.loaded) await this.loadSession(sessionId);
+    if (state.running) {
+      const err = new Error("当前会话正在生成回复，请等待完成或先点击停止。");
+      err.status = 409;
+      throw err;
+    }
+
+    const blocks = [];
+    const cleanImages = [];
+    for (const img of Array.isArray(images) ? images : []) {
+      if (img && typeof img.data === "string" && img.data.length > 0) {
+        const mimeType = typeof img.mimeType === "string" && img.mimeType.startsWith("image/") ? img.mimeType : "image/png";
+        blocks.push({ type: "image", data: img.data, mimeType });
+        cleanImages.push({ data: img.data, mimeType });
+      }
+    }
+    const cleanText = typeof text === "string" ? text : "";
+    if (cleanText.trim().length > 0) {
+      blocks.push({ type: "text", text: cleanText });
+    }
+    if (blocks.length === 0) {
+      const err = new Error("消息内容不能为空。");
+      err.status = 400;
+      throw err;
+    }
+
+    finalizeStreamingItems(state.messages);
+    const userItem = {
+      id: crypto.randomUUID(),
+      type: "user",
+      text: cleanText,
+      images: cleanImages,
+      streaming: false,
+      timestamp: new Date().toISOString(),
+    };
+    state.messages.push(userItem);
+    state.lastSentUserText = cleanText;
+    state.lastSentUserAt = Date.now();
+    state.running = true;
+    state.updatedAt = userItem.timestamp;
+
+    this.emit({ type: "turn_start", sessionId, userItem });
+    this.emit({ type: "sessions_changed" });
+
+    // Run prompt without an artificial short timeout; agent turns can legitimately run for minutes.
+    this.rpc("session/prompt", { sessionId, prompt: blocks }, 0)
+      .then((res) => {
+        finalizeStreamingItems(state.messages);
+        state.running = false;
+        this.emit({
+          type: "turn_end",
+          sessionId,
+          stopReason: res?.stopReason || "end_turn",
+          usage: res?.usage || null,
+        });
+        this.emit({ type: "sessions_changed" });
+      })
+      .catch((err) => {
+        finalizeStreamingItems(state.messages);
+        state.running = false;
+        const errItem = {
+          id: crypto.randomUUID(),
+          type: "error",
+          text: err?.message || "请求失败",
+          timestamp: new Date().toISOString(),
+        };
+        state.messages.push(errItem);
+        this.emit({ type: "turn_error", sessionId, error: errItem });
+        this.emit({ type: "turn_end", sessionId, stopReason: "error" });
+        this.emit({ type: "sessions_changed" });
+      });
+
+    return { ok: true, userItem };
+  }
+
+  async cancelPrompt(sessionId) {
+    await this.ensureStarted();
+    const state = this.sessions.get(sessionId);
+    if (!state) return { ok: true };
+    // Cancel any pending permissions for this session too.
+    for (const [reqId, perm] of this.pendingPermissions.entries()) {
+      if (perm.sessionId === sessionId) {
+        this.respondPermission(reqId, { cancelled: true });
+      }
+    }
+    this.notify("session/cancel", { sessionId });
+    return { ok: true };
+  }
+
+  respondPermission(requestId, { optionId, cancelled = false } = {}) {
+    const perm = this.pendingPermissions.get(requestId);
+    if (!perm) {
+      const err = new Error("权限请求不存在或已处理。");
+      err.status = 404;
+      throw err;
+    }
+    this.pendingPermissions.delete(requestId);
+    const state = this.sessions.get(perm.sessionId);
+    if (state) {
+      state.pendingPermissions = state.pendingPermissions.filter((p) => p.requestId !== requestId);
+    }
+    const outcome = cancelled || !optionId
+      ? { outcome: "cancelled" }
+      : { outcome: "selected", optionId };
+    this._sendRaw({
+      jsonrpc: "2.0",
+      id: perm.rpcId,
+      result: { outcome },
+    });
+    this.emit({
+      type: "permission_resolved",
+      sessionId: perm.sessionId,
+      requestId,
+      optionId: optionId || null,
+      cancelled: Boolean(cancelled || !optionId),
+    });
+    this.emit({ type: "sessions_changed" });
+    return { ok: true };
+  }
+
+  async stop() {
+    this.stopped = true;
+    const proc = this.proc;
+    this.proc = null;
+    this.connected = false;
+    if (proc) {
+      try {
+        proc.kill();
+        await proc.exited;
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+}

@@ -1,0 +1,427 @@
+import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { AcpBridge } from "./acp-bridge.js";
+
+const DEFAULT_HOST = "0.0.0.0";
+const DEFAULT_PORT = 14098;
+const COOKIE_NAME = "agy_web_auth";
+
+const STATIC_FILES = new Map([
+  ["/", { file: "index.html", type: "text/html; charset=utf-8" }],
+  ["/index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
+  ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
+  ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
+  ["/manifest.json", { file: "manifest.json", type: "application/manifest+json; charset=utf-8" }],
+  ["/icon.svg", { file: "icon.svg", type: "image/svg+xml" }],
+]);
+
+const BASE_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'",
+};
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function parseCookies(header) {
+  const map = new Map();
+  if (!header) return map;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    map.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+  }
+  return map;
+}
+
+function createAuthHelper({ username = "", password = "" }) {
+  const enabled = typeof password === "string" && password.length > 0;
+  const secret = crypto.randomBytes(32);
+  const expectedToken = enabled
+    ? crypto.createHmac("sha256", secret).update(`${username}:${password}`).digest("hex")
+    : "";
+
+  function checkBasic(req) {
+    const auth = req.headers.get("authorization") || "";
+    if (!auth.startsWith("Basic ")) return false;
+    let decoded;
+    try {
+      decoded = Buffer.from(auth.slice(6).trim(), "base64").toString("utf8");
+    } catch {
+      return false;
+    }
+    const colon = decoded.indexOf(":");
+    if (colon < 0) return false;
+    const user = decoded.slice(0, colon);
+    const pass = decoded.slice(colon + 1);
+    if (username && !safeEqual(user, username)) return false;
+    return safeEqual(pass, password);
+  }
+
+  function checkCookie(req) {
+    const cookies = parseCookies(req.headers.get("cookie"));
+    const token = cookies.get(COOKIE_NAME);
+    return Boolean(token && safeEqual(token, expectedToken));
+  }
+
+  return {
+    enabled,
+    authorize(req) {
+      if (!enabled) return { ok: true, setCookie: null };
+      if (checkCookie(req)) return { ok: true, setCookie: null };
+      if (checkBasic(req)) {
+        return {
+          ok: true,
+          setCookie: `${COOKIE_NAME}=${expectedToken}; Path=/; HttpOnly; SameSite=Lax`,
+        };
+      }
+      return { ok: false, setCookie: null };
+    },
+    unauthorizedResponse() {
+      return new Response("Authentication required", {
+        status: 401,
+        headers: {
+          ...BASE_HEADERS,
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": 'Basic realm="Agy WebUI", charset="UTF-8"',
+        },
+      });
+    },
+  };
+}
+
+function jsonResponse(data, { status = 200, setCookie = null } = {}) {
+  const headers = {
+    ...BASE_HEADERS,
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json; charset=utf-8",
+  };
+  if (setCookie) headers["Set-Cookie"] = setCookie;
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+async function readJsonBody(req) {
+  try {
+    return await req.json();
+  } catch {
+    const err = new Error("请求体不是合法 JSON。");
+    err.status = 400;
+    throw err;
+  }
+}
+
+export function startAgyWeb(options = {}) {
+  const host = options.host ?? DEFAULT_HOST;
+  const port = options.port ?? DEFAULT_PORT;
+  const cwd = path.resolve(options.cwd || process.cwd());
+  const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+  const publicDir = options.publicDir || path.join(import.meta.dir, "public");
+  const auth = createAuthHelper({
+    username: options.username ?? "",
+    password: options.password ?? "",
+  });
+
+  const bridge =
+    options.bridge ||
+    new AcpBridge({
+      command: options.acpCommand || ["agy", "acp"],
+      cwd,
+      brainRoot,
+      agent: options.agent || "",
+      extraArgs: options.acpArgs || [],
+    });
+
+  const sockets = new Set();
+
+  const unsubscribe = bridge.subscribe((event) => {
+    const payload = JSON.stringify(event);
+    for (const ws of sockets) {
+      try {
+        const subId = ws.data?.sessionId;
+        const isGlobal =
+          event.type === "sessions_changed" ||
+          event.type === "bridge_status" ||
+          event.type === "permission_request" ||
+          event.type === "permission_resolved";
+        if (isGlobal || !event.sessionId || subId === event.sessionId) {
+          ws.send(payload);
+        }
+      } catch {
+        sockets.delete(ws);
+      }
+    }
+  });
+
+  const server = Bun.serve({
+    hostname: host,
+    port,
+    async fetch(req, srv) {
+      const authResult = auth.authorize(req);
+      if (!authResult.ok) return auth.unauthorizedResponse();
+
+      const url = new URL(req.url);
+      const { pathname } = url;
+
+      if (pathname === "/ws") {
+        const upgraded = srv.upgrade(req, {
+          data: { sessionId: url.searchParams.get("sessionId") || null },
+        });
+        if (upgraded) return undefined;
+        return new Response("WebSocket upgrade failed", { status: 400, headers: BASE_HEADERS });
+      }
+
+      if (pathname.startsWith("/api/")) {
+        try {
+          return await handleApi(req, url, bridge, cwd, brainRoot, authResult.setCookie);
+        } catch (err) {
+          const status = Number.isInteger(err?.status) ? err.status : 500;
+          return jsonResponse({ error: err?.message || "服务内部错误" }, { status, setCookie: authResult.setCookie });
+        }
+      }
+
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { ...BASE_HEADERS, Allow: "GET, HEAD" },
+        });
+      }
+
+      const entry = STATIC_FILES.get(pathname);
+      if (!entry) {
+        return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+      }
+      const file = Bun.file(path.join(publicDir, entry.file));
+      if (!(await file.exists())) {
+        return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+      }
+      const headers = {
+        ...BASE_HEADERS,
+        "Content-Type": entry.type,
+        "Cache-Control": pathname === "/" || pathname === "/index.html" ? "no-cache" : "no-store",
+      };
+      if (authResult.setCookie) headers["Set-Cookie"] = authResult.setCookie;
+      return new Response(file, { headers });
+    },
+    websocket: {
+      idleTimeout: 120,
+      open(ws) {
+        sockets.add(ws);
+        ws.send(
+          JSON.stringify({
+            type: "bridge_status",
+            connected: bridge.connected,
+            agentInfo: bridge.agentInfo,
+          }),
+        );
+      },
+      message(ws, raw) {
+        let msg;
+        try {
+          msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+        } catch {
+          return;
+        }
+        if (msg.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+          return;
+        }
+        if (msg.type === "subscribe") {
+          ws.data.sessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
+          if (ws.data.sessionId && !msg.silent) {
+            const state = bridge.sessions.get(ws.data.sessionId);
+            if (state?.loaded) {
+              ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state) }));
+            }
+          }
+        }
+      },
+      close(ws) {
+        sockets.delete(ws);
+      },
+    },
+  });
+
+  return {
+    server,
+    bridge,
+    url: server.url,
+    port: server.port,
+    async stop(force = true) {
+      unsubscribe();
+      for (const ws of sockets) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      sockets.clear();
+      server.stop(force);
+      await bridge.stop();
+    },
+  };
+}
+
+async function handleApi(req, url, bridge, defaultCwd, brainRoot, setCookie) {
+  const { pathname } = url;
+  const method = req.method;
+
+  const mediaMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)$/);
+  if (mediaMatch && (method === "GET" || method === "HEAD")) {
+    const sessionId = decodeURIComponent(mediaMatch[1]);
+    const filename = decodeURIComponent(mediaMatch[2]);
+    if (!/^[\w-]+$/.test(sessionId) || !/^[\w.-]+$/.test(filename) || filename.includes("..")) {
+      return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+    }
+    const filePath = path.join(brainRoot, sessionId, ".user_uploaded", filename);
+    const file = Bun.file(filePath);
+    if (!(await file.exists())) {
+      return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const contentType =
+      ext === ".jpg" || ext === ".jpeg"
+        ? "image/jpeg"
+        : ext === ".gif"
+          ? "image/gif"
+          : ext === ".webp"
+            ? "image/webp"
+            : "image/png";
+    const headers = {
+      ...BASE_HEADERS,
+      "Content-Type": contentType,
+      "Cache-Control": "private, max-age=86400",
+    };
+    if (setCookie) headers["Set-Cookie"] = setCookie;
+    return new Response(file, { headers });
+  }
+
+  if (pathname === "/api/health" && method === "GET") {
+    return jsonResponse(
+      {
+        ok: true,
+        connected: bridge.connected,
+        agentInfo: bridge.agentInfo,
+        cwd: defaultCwd,
+      },
+      { setCookie },
+    );
+  }
+
+  if (pathname === "/api/sessions" && method === "GET") {
+    const sessions = await bridge.listSessions();
+    return jsonResponse({ sessions, agentInfo: bridge.agentInfo, cwd: defaultCwd }, { setCookie });
+  }
+
+  if (pathname === "/api/sessions" && method === "POST") {
+    let body = {};
+    try {
+      body = await req.json();
+    } catch {
+      body = {};
+    }
+    const targetCwd = typeof body?.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : defaultCwd;
+    const snapshot = await bridge.createSession(targetCwd);
+    return jsonResponse({ snapshot }, { status: 201, setCookie });
+  }
+
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|config|prompt|cancel))?$/);
+  if (sessionMatch) {
+    const sessionId = decodeURIComponent(sessionMatch[1]);
+    const action = sessionMatch[2] || "";
+
+    if (!action && method === "GET") {
+      const forceReload = url.searchParams.get("reload") === "1";
+      const snapshot = await bridge.loadSession(sessionId, { forceReload });
+      return jsonResponse({ snapshot }, { setCookie });
+    }
+    if (action === "fork" && method === "POST") {
+      const snapshot = await bridge.forkSession(sessionId);
+      return jsonResponse({ snapshot }, { status: 201, setCookie });
+    }
+    if (action === "config" && method === "POST") {
+      const body = await readJsonBody(req);
+      if (typeof body?.configId !== "string" || typeof body?.value !== "string") {
+        const err = new Error("configId 和 value 必须为字符串。");
+        err.status = 400;
+        throw err;
+      }
+      const configOptions = await bridge.setConfig(sessionId, body.configId, body.value);
+      return jsonResponse({ configOptions }, { setCookie });
+    }
+    if (action === "prompt" && method === "POST") {
+      const body = await readJsonBody(req);
+      const result = await bridge.startPrompt(sessionId, {
+        text: body?.text || "",
+        images: Array.isArray(body?.images) ? body.images : [],
+      });
+      return jsonResponse(result, { status: 202, setCookie });
+    }
+    if (action === "cancel" && method === "POST") {
+      const result = await bridge.cancelPrompt(sessionId);
+      return jsonResponse(result, { setCookie });
+    }
+  }
+
+  const permMatch = pathname.match(/^\/api\/permissions\/([^/]+)$/);
+  if (permMatch && method === "POST") {
+    const requestId = decodeURIComponent(permMatch[1]);
+    const body = await readJsonBody(req);
+    const result = bridge.respondPermission(requestId, {
+      optionId: typeof body?.optionId === "string" ? body.optionId : undefined,
+      cancelled: Boolean(body?.cancelled),
+    });
+    return jsonResponse(result, { setCookie });
+  }
+
+  return jsonResponse({ error: "Not Found" }, { status: 404, setCookie });
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: {
+      host: { type: "string" },
+      port: { type: "string" },
+      cwd: { type: "string" },
+      agent: { type: "string" },
+      username: { type: "string" },
+      password: { type: "string" },
+      "no-auth": { type: "boolean", default: false },
+    },
+  });
+
+  const host = values.host ?? process.env.AGY_WEB_HOST ?? process.env.OPENCODE_BIND_ADDRESS ?? DEFAULT_HOST;
+  const port = Number(values.port ?? process.env.AGY_WEB_PORT ?? DEFAULT_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid port: ${port}`);
+  }
+  const cwd = values.cwd ?? process.env.AGY_WEB_CWD ?? process.env.OPENCODE_WORKING_DIR ?? process.cwd();
+  const agent = values.agent ?? process.env.AGY_WEB_AGENT ?? "";
+  const username = values.username ?? process.env.AGY_WEB_USERNAME ?? process.env.OPENCODE_SERVER_USERNAME ?? "";
+  const password = values["no-auth"]
+    ? ""
+    : (values.password ?? process.env.AGY_WEB_PASSWORD ?? process.env.OPENCODE_SERVER_PASSWORD ?? "");
+
+  const instance = startAgyWeb({ host, port, cwd, agent, username, password });
+  const authLabel = password ? "Basic Auth enabled" : "no auth";
+  console.log(`Agy WebUI listening on http://${host}:${instance.port} (cwd=${cwd}, ${authLabel})`);
+
+  // Eagerly warm up the ACP bridge so the first page open is instant.
+  instance.bridge.ensureStarted().catch((err) => {
+    console.error(`Agy ACP initial warmup failed (will retry on request): ${err.message}`);
+  });
+
+  const shutdown = async () => {
+    await instance.stop(true);
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
