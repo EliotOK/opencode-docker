@@ -76,12 +76,75 @@ function normalizeQuotaPayload(raw) {
 
 function stripRewindContextWrapper(text) {
   if (typeof text !== "string") return "";
-  const start = text.indexOf(REWIND_CTX_START);
-  const end = text.indexOf(REWIND_CTX_END);
+  const trimmed = text.trimStart();
+  const start = trimmed.indexOf(REWIND_CTX_START);
+  const end = trimmed.indexOf(REWIND_CTX_END);
   if (start === 0 && end > start) {
-    return text.slice(end + REWIND_CTX_END.length).replace(/^\s+/, "");
+    return trimmed.slice(end + REWIND_CTX_END.length).replace(/^\s+/, "");
   }
   return text;
+}
+
+export function expandRewindContextMessages(messages) {
+  const out = [];
+  for (const item of messages) {
+    if (item?.type !== "user" || typeof item.text !== "string") {
+      out.push(item);
+      continue;
+    }
+    const trimmed = item.text.trimStart();
+    const start = trimmed.indexOf(REWIND_CTX_START);
+    const end = trimmed.indexOf(REWIND_CTX_END);
+    if (start !== 0 || end <= start) {
+      out.push(item);
+      continue;
+    }
+
+    const inner = trimmed.slice(start + REWIND_CTX_START.length, end).trim();
+    const trailingRaw = trimmed.slice(end + REWIND_CTX_END.length).replace(/^\s+/, "");
+    const firstTurnMatch = inner.match(/(?:^|\n)((?:User|Assistant):\n[\s\S]*)$/);
+    const turnsBody = firstTurnMatch ? firstTurnMatch[1] : "";
+    const blocks = turnsBody ? turnsBody.split(/\n\n---\n\n(?=(?:User|Assistant):\n)/) : [];
+
+    let reconstructedCount = 0;
+    for (const block of blocks) {
+      let type = null;
+      let body = "";
+      if (block.startsWith("User:\n")) {
+        type = "user";
+        body = block.slice("User:\n".length).trim();
+      } else if (block.startsWith("Assistant:\n")) {
+        type = "assistant";
+        body = block.slice("Assistant:\n".length).trim();
+      }
+      if (!type || !body) continue;
+      out.push({
+        id: crypto.randomUUID(),
+        type,
+        text: body,
+        images: [],
+        streaming: false,
+        timestamp: item.timestamp || new Date().toISOString(),
+      });
+      reconstructedCount++;
+    }
+
+    if (reconstructedCount > 0) {
+      out.push({
+        id: crypto.randomUUID(),
+        type: "divider",
+        text: "已回溯至此 · 后续内容已清除",
+        streaming: false,
+        timestamp: item.timestamp || new Date().toISOString(),
+      });
+    }
+
+    out.push({
+      ...item,
+      text: trailingRaw === "(见附带图片)" ? "" : trailingRaw,
+    });
+  }
+  return out;
 }
 
 function buildRewindContext(priorMessages) {
@@ -148,7 +211,9 @@ function parseTranscriptUserTurns(brainRoot, sessionId) {
     }
     if (entry?.type !== "USER_INPUT" || typeof entry.content !== "string") continue;
     const reqMatch = entry.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-    const text = reqMatch ? reqMatch[1].trim() : "";
+    const rawText = reqMatch ? reqMatch[1].trim() : "";
+    const stripped = stripRewindContextWrapper(rawText);
+    const text = stripped === "(见附带图片)" ? "" : stripped;
     const mediaRegex = /\/\.user_uploaded\/([\w.-]+)/g;
     const files = [];
     let m;
@@ -590,7 +655,8 @@ export class AcpBridge {
     } else if (kind === "plan") {
       state.plan = Array.isArray(update.entries) ? update.entries : [];
     } else if (kind === "user_message_chunk") {
-      const text = stripRewindContextWrapper(extractText(update.content));
+      const rawText = extractText(update.content);
+      const text = state.replaying ? rawText : stripRewindContextWrapper(rawText);
       const image = normalizeImage(update.content);
       // Avoid duplicating a live prompt we already inserted optimistically.
       const recentlySent =
@@ -813,6 +879,7 @@ export class AcpBridge {
     } finally {
       state.replaying = false;
       finalizeStreamingItems(state.messages);
+      state.messages = expandRewindContextMessages(state.messages);
       state.messages = hydrateMessagesWithTranscriptImages(state.messages, this.brainRoot, sessionId);
     }
 

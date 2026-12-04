@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { hydrateMessagesWithTranscriptImages } from "../agy-web/acp-bridge.js";
+import { expandRewindContextMessages, hydrateMessagesWithTranscriptImages } from "../agy-web/acp-bridge.js";
 import { startAgyWeb } from "../agy-web/server.js";
 
 const MOCK_ACP_SCRIPT = `
@@ -142,6 +142,8 @@ async function handle(msg) {
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     const textBlock = (msg.params.prompt || []).find((b) => b.type === "text")?.text || "";
+    const sess = sessions.get(sid);
+    if (sess) sess.history.push({ role: "user", text: textBlock });
 
     send({
       jsonrpc: "2.0",
@@ -219,12 +221,14 @@ async function handle(msg) {
       });
     }
 
+    const replyText = "Echo: " + textBlock;
+    if (sess) sess.history.push({ role: "assistant", text: replyText });
     send({
       jsonrpc: "2.0",
       method: "session/update",
       params: {
         sessionId: sid,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Echo: " + textBlock } },
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: replyText } },
       },
     });
     send({
@@ -568,6 +572,38 @@ test("agy-web rewind creates a clean session with prior context injected once an
     const afterSecond = await (await fetch(url(`/api/sessions/${newSid}`), { headers: auth })).json();
     const secondReply = afterSecond.snapshot.messages.filter((m) => m.type === "assistant").at(-1);
     expect(secondReply.text).toBe("Echo: Follow-up turn");
+
+    // Reloading the rewound session from ACP (simulating server restart or ↻ reload)
+    // must reconstruct the prior turns + divider instead of hiding them.
+    const reloaded = await (await fetch(url(`/api/sessions/${newSid}?reload=1`), { headers: auth })).json();
+    expect(reloaded.snapshot.messages.map((m) => [m.type, m.text])).toEqual([
+      ["user", "Hello history"],
+      ["assistant", "Welcome back!"],
+      ["divider", "已回溯至此 · 后续内容已清除"],
+      ["user", "Revised good prompt"],
+      ["assistant", lastReply.text],
+      ["user", "Follow-up turn"],
+      ["assistant", "Echo: Follow-up turn"],
+    ]);
+
+    // Unit check: markdown horizontal rules inside assistant replies do not split turns
+    const expanded = expandRewindContextMessages([
+      {
+        id: "u-rewound",
+        type: "user",
+        text:
+          "<!-- agy-web-rewind-context -->\n" +
+          "以下是回溯节点之前的对话历史：\n\n" +
+          "User:\nFirst Q\n\n---\n\nAssistant:\nPart A\n\n---\n\nPart B\n" +
+          "<!-- /agy-web-rewind-context -->\n\nNew Q",
+      },
+    ]);
+    expect(expanded.map((m) => [m.type, m.text])).toEqual([
+      ["user", "First Q"],
+      ["assistant", "Part A\n\n---\n\nPart B"],
+      ["divider", "已回溯至此 · 后续内容已清除"],
+      ["user", "New Q"],
+    ]);
 
     ws.close();
   } finally {
