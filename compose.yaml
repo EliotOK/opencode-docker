@@ -114,12 +114,12 @@ services:
           done
           mkdir -p "$$HOME/.config/fish/conf.d"
           printf 'fish_add_path -g "%s/.local/bin"\n' "$$HOME" > "$$HOME/.config/fish/conf.d/agy.fish"
-          agy_web_script="$${OPENCODE_AGY_WEB_SCRIPT:-/home/bun/workspace/agy-web/server.js}"
+          agy_web_script="$${OPENCODE_AGY_WEB_SCRIPT:-/opt/agy-web/server.js}"
           if [ "$${OPENCODE_AGY_WEB:-0}" = "1" ] && [ -x "$$agy_bin/agy" ] && [ -f "$$agy_web_script" ] && command -v bun >/dev/null 2>&1; then
-            bun "$$agy_web_script" \
+            PATH="$$HOME/.local/bin:$$PATH" bun "$$agy_web_script" \
               --host "$${OPENCODE_AGY_WEB_HOST:-$$1}" \
               --port "$${OPENCODE_AGY_WEB_PORT:-14098}" \
-              --cwd "$${OPENCODE_WORKING_DIR:-/home/bun/workspace}" \
+              --cwd "$${OPENCODE_WORKING_DIR:-$$(pwd)}" \
               >> "$$agy_root/agy-web.log" 2>&1 &
           fi
         fi
@@ -158,6 +158,13 @@ services:
       - type: bind
         source: ${OPENCODE_AGY_SKILLS_SOURCE:-./config/agy/skills}
         target: /opt/agy-skills
+        read_only: true
+        bind:
+          create_host_path: false
+      # Shared LAN ACP WebUI for `agy`, mounted read-only at /opt/agy-web.
+      - type: bind
+        source: ${OPENCODE_AGY_WEB_SOURCE:-./agy-web}
+        target: /opt/agy-web
         read_only: true
         bind:
           create_host_path: false

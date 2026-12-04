@@ -713,32 +713,38 @@ def test_compose_startup_skips_agy_when_disabled(tmp_path):
     assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 4096"
 
 
-def test_compose_startup_launches_agy_web_when_enabled(tmp_path):
+@pytest.mark.parametrize("compose_name,port", [
+    ("compose.runtime.yaml", "4098"),
+    ("compose.yaml", "14098"),
+])
+def test_compose_startup_launches_agy_web_when_enabled(tmp_path, compose_name, port):
     if shutil.which("bun") is None:
         pytest.skip("bun is required to test agy-web launch")
-    script = extract_compose_start_script("compose.yaml")
+    script = extract_compose_start_script(compose_name)
     tools, _, opencode_log = build_agy_startup_stubs(tmp_path)
     home = tmp_path / "home"
     data = tmp_path / "opencode-data"
+    workdir = tmp_path / "project-cwd"
     web_args_log = tmp_path / "agy-web.args"
     web_script = tmp_path / "agy-web-stub.js"
     web_script.write_text(
         'const fs = require("fs");\n'
-        'fs.writeFileSync(process.env.AGY_WEB_ARGS_LOG, process.argv.slice(2).join(" "));\n'
+        'fs.writeFileSync(process.env.AGY_WEB_ARGS_LOG, process.argv.slice(2).join(" ") + "\\n" + process.env.PATH);\n'
     )
     home.mkdir()
     data.mkdir()
+    workdir.mkdir()
 
     env = os.environ.copy()
+    env.pop("OPENCODE_WORKING_DIR", None)
     env.update(
         HOME=str(home),
         XDG_DATA_HOME=str(data),
         OPENCODE_INSTALL_AGY="1",
         OPENCODE_AGY_WEB="1",
         OPENCODE_AGY_WEB_HOST="0.0.0.0",
-        OPENCODE_AGY_WEB_PORT="14098",
+        OPENCODE_AGY_WEB_PORT=port,
         OPENCODE_AGY_WEB_SCRIPT=str(web_script),
-        OPENCODE_WORKING_DIR=str(tmp_path),
         AGY_WEB_ARGS_LOG=str(web_args_log),
         PATH=f"{tools}:{env['PATH']}",
         CURL_LOG=str(tmp_path / "curl.log"),
@@ -747,7 +753,7 @@ def test_compose_startup_launches_agy_web_when_enabled(tmp_path):
 
     subprocess.run(
         ["sh", "-eu", "-c", script, "opencode-start", "0.0.0.0", "14096"],
-        env=env, check=True, text=True, capture_output=True,
+        cwd=workdir, env=env, check=True, text=True, capture_output=True,
     )
     # Wait briefly for the background stub process to flush its args file.
     import time
@@ -755,5 +761,7 @@ def test_compose_startup_launches_agy_web_when_enabled(tmp_path):
         if web_args_log.exists() and web_args_log.read_text():
             break
         time.sleep(0.05)
-    assert web_args_log.read_text() == f"--host 0.0.0.0 --port 14098 --cwd {tmp_path}"
+    args_line, path_line = web_args_log.read_text().splitlines()
+    assert args_line == f"--host 0.0.0.0 --port {port} --cwd {workdir}"
+    assert path_line.startswith(f"{home}/.local/bin:")
     assert opencode_log.read_text().strip() == "serve --hostname 0.0.0.0 --port 14096"
