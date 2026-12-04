@@ -141,7 +141,7 @@ def launcher_workspace(tmp_path):
         'printf "%s\\000" "$@" >> "$ARGS_LOG"\n'
         'printf "\\000" >> "$ARGS_LOG"\n'
         'printf "%s\\n" "$BUN_VERSION" "${OPENCODE_VERSION-$OPENCODE_DEFAULT_VERSION}" "$OPENCODE_DEFAULT_CONFIG_SOURCE" > "$VERSIONS_LOG"\n'
-        'for key in OPENCODE_VERSION OPENCODE_PORT OPENCODE_BIND_ADDRESS OPENCODE_IMAGE OPENCODE_CONFIG_SOURCE OPENCODE_SKILLS_SOURCE OPENCODE_HTTP_PROXY OPENCODE_HTTPS_PROXY HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do\n'
+        'for key in BUN_VERSION UV_VERSION OPENCODE_VERSION OPENCODE_PORT OPENCODE_AGY_WEB_PORT OPENCODE_AGY_WEB OPENCODE_BIND_ADDRESS OPENCODE_IMAGE OPENCODE_CONFIG_SOURCE OPENCODE_SKILLS_SOURCE OPENCODE_AGY_SKILLS_SOURCE OPENCODE_AGY_WEB_SOURCE OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD OPENCODE_HTTP_PROXY OPENCODE_HTTPS_PROXY HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do\n'
         '  printf "%s=" "$key"\n'
         '  printenv "$key" || printf "<unset>\\n"\n'
         'done > "$VERSIONS_LOG.env"\n'
@@ -185,15 +185,25 @@ def launcher_calls(args_log):
 @pytest.mark.parametrize("build", [False, True])
 @pytest.mark.parametrize("opencode_override", [None, "2.0.0"])
 @pytest.mark.parametrize("with_override", [False, True])
-def test_launcher_keeps_overrides_versions_and_paths_with_spaces(
+def test_launcher_ignores_host_env_and_applies_cli_flags_and_versions(
     launcher_workspace, tmp_path, build, opencode_override, with_override,
 ):
     workspace, env, args_log, versions_log, bake_log, temporary = launcher_workspace
     if not with_override:
         (workspace / "compose.override.yaml").unlink()
+    # Poison host env vars; start.sh must ignore all of them and rely on CLI flags + versions.env.
+    env.update(
+        BUN_VERSION="9.8.7",
+        UV_VERSION="9.9.9",
+        OPENCODE_VERSION="9.9.9",
+        OPENCODE_PORT="19999",
+        OPENCODE_IMAGE="poison:env",
+        HTTP_PROXY="http://poison:1111",
+        http_proxy="http://poison:1111",
+    )
+    command = ["sh", str(workspace / "start.sh"), "--bun-version", "1.9.9"]
     if opencode_override:
-        env["OPENCODE_VERSION"] = opencode_override
-    command = ["sh", str(workspace / "start.sh")]
+        command += ["--opencode-version", opencode_override]
     if build:
         command.append("--build")
     subprocess.run(command, cwd=tmp_path, env=env, check=True)
@@ -227,8 +237,13 @@ def test_launcher_keeps_overrides_versions_and_paths_with_spaces(
         text=True,
     )
     assert versions_log.read_text().splitlines() == [
-        "9.8.7", opencode_override or default_opencode, str(workspace / "config" / "opencode")
+        "1.9.9", opencode_override or default_opencode, str(workspace / "config" / "opencode")
     ]
+    settings = dict(line.split("=", 1) for line in Path(f"{versions_log}.env").read_text().splitlines())
+    assert settings["OPENCODE_PORT"] == "<unset>"
+    assert settings["OPENCODE_IMAGE"] == "<unset>"
+    assert settings["HTTP_PROXY"] == "<unset>"
+    assert settings["http_proxy"] == "<unset>"
 
 
 @pytest.mark.parametrize("failure,expected_count", [("print", 1), ("bake", 2)])
@@ -293,10 +308,17 @@ def test_launcher_flags_override_environment_and_keep_quoted_values(launcher_wor
     workspace, env, args_log, versions_log, _, _ = launcher_workspace
     env.update(OPENCODE_PORT="1000", OPENCODE_IMAGE="old:image", OPENCODE_HTTP_PROXY="old")
     flags = [
-        "--port=8090", "--port", "8091", "--bind", "127.0.0.1",
-        "--image=new:image", "--config-source", "config with spaces",
-        "--skills-source=skills with spaces", "--proxy", "http://proxy:7890",
-        "--https-proxy=https://secure:7891", "--no-proxy=localhost,127.0.0.1",
+        "--port=8090", "--port", "8091", "--agy-web-port=8092", "--no-agy-web",
+        "--bind", "127.0.0.1", "--image=new:image",
+        "--config-source", "config with spaces",
+        "--skills-source=skills with spaces",
+        "--agy-skills-source=agy skills dir",
+        "--agy-web-source=agy web dir",
+        "--username=alice", "--password=secret",
+        "--proxy", "http://proxy:7890",
+        "--https-proxy=https://secure:7891",
+        "--all-proxy=socks5://proxy:7892",
+        "--no-proxy=localhost,127.0.0.1",
     ]
     if build:
         flags.append("--build")
@@ -306,12 +328,19 @@ def test_launcher_flags_override_environment_and_keep_quoted_values(launcher_wor
     )
     settings = dict(line.split("=", 1) for line in Path(f"{versions_log}.env").read_text().splitlines())
     assert settings["OPENCODE_PORT"] == "8091"
+    assert settings["OPENCODE_AGY_WEB_PORT"] == "8092"
+    assert settings["OPENCODE_AGY_WEB"] == "0"
     assert settings["OPENCODE_BIND_ADDRESS"] == "127.0.0.1"
     assert settings["OPENCODE_IMAGE"] == "new:image"
     assert settings["OPENCODE_CONFIG_SOURCE"] == "config with spaces"
     assert settings["OPENCODE_SKILLS_SOURCE"] == "skills with spaces"
+    assert settings["OPENCODE_AGY_SKILLS_SOURCE"] == "agy skills dir"
+    assert settings["OPENCODE_AGY_WEB_SOURCE"] == "agy web dir"
+    assert settings["OPENCODE_SERVER_USERNAME"] == "alice"
+    assert settings["OPENCODE_SERVER_PASSWORD"] == "secret"
     assert settings["OPENCODE_HTTP_PROXY"] == "http://proxy:7890"
     assert settings["OPENCODE_HTTPS_PROXY"] == "https://secure:7891"
+    assert settings["ALL_PROXY"] == "socks5://proxy:7892"
     assert settings["NO_PROXY"] == "localhost,127.0.0.1"
     assert launcher_calls(args_log)[-1][-3:] == ["--timeout", "60", "service name"]
 
@@ -355,9 +384,10 @@ def test_launcher_defaults_leave_dotenv_overrides_to_compose(launcher_workspace)
 @pytest.mark.parametrize("build", [False, True])
 def test_launcher_pull_policy(launcher_workspace, flags, policy, build):
     workspace, env, args_log, versions_log, _, _ = launcher_workspace
-    env["OPENCODE_IMAGE"] = "custom:cached"
+    env["OPENCODE_IMAGE"] = "ignored:env"
     subprocess.run(
         ["sh", str(workspace / "start.sh"), *(["--build"] if build else []),
+         "--image", "custom:cached",
          *flags, "--", "--timeout", "60", "service with spaces"],
         env=env, check=True,
     )
