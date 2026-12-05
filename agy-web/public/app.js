@@ -6,6 +6,7 @@ const state = {
   quotaLoading: false,
   quotaError: "",
   planOpen: false,
+  planDismissedSig: "",
   ws: null,
   wsConnected: false,
   reconnectAttempt: 0,
@@ -182,14 +183,34 @@ function renderMarkdown(raw) {
       continue;
     }
 
-    // Unordered list
+    // Unordered list (including GFM task lists: - [ ] / - [x])
     if (/^\s*[-*+]\s+/.test(line)) {
       const items = [];
+      let hasTask = false;
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+        const rawItem = lines[i].replace(/^\s*[-*+]\s+/, "");
+        const taskMatch = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
+        if (taskMatch) {
+          hasTask = true;
+          items.push({ task: true, checked: taskMatch[1].toLowerCase() === "x", text: taskMatch[2] });
+        } else {
+          items.push({ task: false, text: rawItem });
+        }
         i++;
       }
-      html.push(`<ul>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ul>`);
+      const liHtml = items
+        .map((it) => {
+          if (it.task) {
+            return (
+              `<li class="task-item${it.checked ? " done" : ""}">` +
+              `<span class="task-box${it.checked ? " checked" : ""}" aria-hidden="true">${it.checked ? "✓" : ""}</span>` +
+              `<span class="task-text">${renderInline(it.text)}</span></li>`
+            );
+          }
+          return `<li>${renderInline(it.text)}</li>`;
+        })
+        .join("");
+      html.push(`<ul${hasTask ? ' class="task-list"' : ""}>${liHtml}</ul>`);
       continue;
     }
 
@@ -231,9 +252,45 @@ function formatTime(iso) {
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
   if (sameDay) {
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
   }
   return d.toLocaleDateString([], { month: "2-digit", day: "2-digit" });
+}
+
+function formatMessageTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return hhmm;
+  }
+  const mmdd = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${mmdd} ${hhmm}`;
+  }
+  return `${d.getFullYear()}-${mmdd} ${hhmm}`;
+}
+
+function formatFullTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function buildTimeEl(iso, className = "msg-time") {
+  const label = formatMessageTime(iso);
+  if (!label) return null;
+  const t = document.createElement("time");
+  t.className = className;
+  t.dateTime = iso;
+  t.title = formatFullTime(iso);
+  t.textContent = label;
+  return t;
 }
 
 function formatTokens(n) {
@@ -550,8 +607,20 @@ function renderPlan() {
     status: normalizePlanStatus(e?.status),
   }));
   const doneCount = normalized.filter((e) => e.status === "completed").length;
+  const skippedCount = normalized.filter((e) => e.status === "skipped").length;
   const active = normalized.find((e) => e.status === "in_progress");
-  const allDone = doneCount === normalized.length;
+  const allDone = doneCount + skippedCount === normalized.length;
+  const pct = Math.round(((doneCount + skippedCount) / normalized.length) * 100);
+  const sig = normalized.map((e) => `${e.status}:${e.text}`).join("|");
+
+  // Allow dismissing a finished checklist; any new or active plan automatically reappears.
+  if (allDone && state.planDismissedSig === sig) {
+    el.planDock.hidden = true;
+    return;
+  }
+  if (!allDone && state.planDismissedSig) {
+    state.planDismissedSig = "";
+  }
 
   let details = el.planDock.querySelector("details.plan-card");
   if (!details) {
@@ -563,9 +632,13 @@ function renderPlan() {
       state.planOpen = details.open;
     });
     const summary = document.createElement("summary");
+    const progress = document.createElement("div");
+    progress.className = "plan-progress-track";
+    progress.innerHTML = '<div class="plan-progress-fill"></div>';
     const list = document.createElement("ul");
     list.className = "plan-list";
     details.appendChild(summary);
+    details.appendChild(progress);
     details.appendChild(list);
     el.planDock.appendChild(details);
   }
@@ -577,13 +650,33 @@ function renderPlan() {
   const heading = active
     ? active.text
     : allDone
-      ? "全部步骤已完成"
-      : normalized.find((e) => e.status === "pending")?.text || "执行计划";
+      ? "任务清单已全部完成"
+      : normalized.find((e) => e.status === "pending")?.text || "任务清单";
+  const dismissHtml = allDone
+    ? '<button class="plan-dismiss-btn" type="button" title="收起已完成清单" aria-label="收起已完成清单">×</button>'
+    : "";
   summary.innerHTML =
     `${indicator}` +
     `<span class="plan-summary-title">${escapeHtml(heading)}</span>` +
     `<span class="plan-counter">${doneCount} / ${normalized.length}</span>` +
+    dismissHtml +
     `<span class="plan-caret">▾</span>`;
+
+  const dismissBtn = summary.querySelector(".plan-dismiss-btn");
+  if (dismissBtn) {
+    dismissBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.planDismissedSig = sig;
+      el.planDock.hidden = true;
+    });
+  }
+
+  const fill = details.querySelector(".plan-progress-fill");
+  if (fill) {
+    fill.style.width = `${pct}%`;
+    fill.classList.toggle("done", allDone);
+  }
 
   const list = details.querySelector(".plan-list");
   list.innerHTML = "";
@@ -787,21 +880,693 @@ function renderConfigSheet() {
   }
 }
 
-// Messages rendering (incremental updates per item ID)
-function appendUserActions(wrap, messageId) {
-  if (wrap.querySelector(".msg-user-actions")) return;
-  const actions = document.createElement("div");
-  actions.className = "msg-user-actions";
+// Readable tool call helpers (paths, diffs, commands, file I/O, MCP)
+function shortenPath(rawPath) {
+  if (!rawPath || typeof rawPath !== "string") return "";
+  const clean = rawPath.replace(/\\/g, "/");
+  const cwd = String(state.snapshot?.cwd || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (cwd && clean.startsWith(`${cwd}/`)) {
+    return clean.slice(cwd.length + 1);
+  }
+  const homeMatch = clean.match(/^\/home\/[^/]+\/(.+)$/);
+  if (homeMatch) return `~/${homeMatch[1]}`;
+  return clean;
+}
+
+function countLines(text) {
+  if (!text || typeof text !== "string") return 0;
+  return text.replace(/\r\n/g, "\n").split("\n").length;
+}
+
+function computeLineDiff(oldText, newText) {
+  const oldLines = String(oldText ?? "").replace(/\r\n/g, "\n").split("\n");
+  const newLines = String(newText ?? "").replace(/\r\n/g, "\n").split("\n");
+  if (oldLines.length === 1 && oldLines[0] === "" && !oldText) oldLines.length = 0;
+  if (newLines.length === 1 && newLines[0] === "" && !newText) newLines.length = 0;
+
+  const n = oldLines.length;
+  const m = newLines.length;
+  // Guard against O(N*M) blowup on huge edits.
+  if (n * m > 120_000) {
+    const ops = [
+      ...oldLines.map((text) => ({ type: "del", text })),
+      ...newLines.map((text) => ({ type: "add", text })),
+    ];
+    return { ops, added: m, removed: n };
+  }
+
+  const dp = new Uint32Array((n + 1) * (m + 1));
+  const cols = m + 1;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      if (oldLines[i] === newLines[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+      } else {
+        const down = dp[(i + 1) * cols + j];
+        const right = dp[i * cols + (j + 1)];
+        dp[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  let added = 0;
+  let removed = 0;
+  while (i < n && j < m) {
+    if (oldLines[i] === newLines[j]) {
+      ops.push({ type: "ctx", text: oldLines[i] });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+      ops.push({ type: "del", text: oldLines[i] });
+      removed++;
+      i++;
+    } else {
+      ops.push({ type: "add", text: newLines[j] });
+      added++;
+      j++;
+    }
+  }
+  while (i < n) {
+    ops.push({ type: "del", text: oldLines[i++] });
+    removed++;
+  }
+  while (j < m) {
+    ops.push({ type: "add", text: newLines[j++] });
+    added++;
+  }
+  return { ops, added, removed };
+}
+
+function collapseContextOps(ops, keep = 2) {
+  const result = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].type !== "ctx") {
+      result.push(ops[idx++]);
+      continue;
+    }
+    const start = idx;
+    while (idx < ops.length && ops[idx].type === "ctx") idx++;
+    const run = ops.slice(start, idx);
+    const isLeading = start === 0;
+    const isTrailing = idx === ops.length;
+    if (run.length <= keep * 2 + 2) {
+      result.push(...run);
+    } else if (isLeading) {
+      result.push({ type: "skip", count: run.length - keep });
+      result.push(...run.slice(run.length - keep));
+    } else if (isTrailing) {
+      result.push(...run.slice(0, keep));
+      result.push({ type: "skip", count: run.length - keep });
+    } else {
+      result.push(...run.slice(0, keep));
+      result.push({ type: "skip", count: run.length - keep * 2 });
+      result.push(...run.slice(run.length - keep));
+    }
+  }
+  return result;
+}
+
+function getEditHunks(args) {
+  if (!args || typeof args !== "object") return [];
+  if (Array.isArray(args.Edits) && args.Edits.length) {
+    return args.Edits.map((e) => ({
+      target: String(e?.Target ?? e?.target ?? ""),
+      replacement: String(e?.Replacement ?? e?.replacement ?? ""),
+    }));
+  }
+  if (typeof args.Target === "string" || typeof args.Replacement === "string") {
+    return [{ target: String(args.Target ?? ""), replacement: String(args.Replacement ?? "") }];
+  }
+  if (typeof args.old_string === "string" || typeof args.new_string === "string") {
+    return [{ target: String(args.old_string ?? ""), replacement: String(args.new_string ?? "") }];
+  }
+  return [];
+}
+
+function parseReadOutput(output) {
+  const text = String(output || "").replace(/\r\n/g, "\n");
+  const m = text.match(/^Showing lines (\d+)-(\d+) of (\d+)\n?/);
+  if (m) {
+    return {
+      header: `L${m[1]}–${m[2]} / ${m[3]} 行`,
+      body: text.slice(m[0].length),
+    };
+  }
+  return { header: "", body: text };
+}
+
+function parseCommandOutput(output, itemExitCode) {
+  let text = String(output || "");
+  let exitCode = typeof itemExitCode === "number" ? itemExitCode : null;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        if (typeof parsed.output === "string") text = parsed.output;
+        if (exitCode === null && typeof parsed.exit_code === "number") exitCode = parsed.exit_code;
+        if (exitCode === null && typeof parsed.exitCode === "number") exitCode = parsed.exitCode;
+      }
+    } catch {
+      // Keep original text.
+    }
+  }
+  text = text.replace(/\r\n/g, "\n");
+  const headMatch = text.match(/^Command exited with code (-?\d+)\.\s*(?:\n\s*Command output:\n?)?/);
+  if (headMatch) {
+    if (exitCode === null) exitCode = Number(headMatch[1]);
+    text = text.slice(headMatch[0].length);
+  }
+  return { exitCode, body: text.replace(/\n+$/, "") };
+}
+
+function describeToolCall(item) {
+  const name = String(item.name || "").trim().toLowerCase();
+  const kind = String(item.kind || "other").toLowerCase();
+  const args = item.args && typeof item.args === "object" ? item.args : null;
+  const rawPath =
+    args?.Path ||
+    args?.path ||
+    args?.filePath ||
+    args?.file_path ||
+    item.locations?.[0]?.path ||
+    "";
+
+  if (name === "read_file" || (kind === "read" && rawPath)) {
+    const short = shortenPath(rawPath) || item.title || "读取文件";
+    const parsed = parseReadOutput(item.output);
+    let meta = parsed.header;
+    if (!meta && (args?.StartLine || args?.EndLine)) {
+      meta = `L${args.StartLine || 1}–${args.EndLine || "EOF"}`;
+    }
+    return {
+      mode: "read",
+      badge: "读取",
+      badgeClass: "read",
+      title: short,
+      titleClass: "mono",
+      tooltip: rawPath || short,
+      metaHtml: meta ? `<span class="tool-meta-pill">${escapeHtml(meta)}</span>` : "",
+      rawPath,
+    };
+  }
+
+  if (name === "edit_file" || (kind === "edit" && getEditHunks(args).length > 0)) {
+    const short = shortenPath(rawPath) || item.title || "修改文件";
+    const hunks = getEditHunks(args);
+    let added = 0;
+    let removed = 0;
+    for (const h of hunks) {
+      const diff = computeLineDiff(h.target, h.replacement);
+      added += diff.added;
+      removed += diff.removed;
+    }
+    const statParts = [];
+    if (added > 0) statParts.push(`<span class="diff-stat-add">+${added}</span>`);
+    if (removed > 0) statParts.push(`<span class="diff-stat-del">-${removed}</span>`);
+    if (hunks.length > 1) statParts.push(`<span class="tool-meta-pill">${hunks.length} 处</span>`);
+    return {
+      mode: "edit",
+      badge: "修改",
+      badgeClass: "edit",
+      title: short,
+      titleClass: "mono",
+      tooltip: rawPath || short,
+      metaHtml: statParts.join(""),
+      rawPath,
+      hunks,
+    };
+  }
+
+  if (name === "write_file" || (kind === "edit" && typeof args?.Content === "string")) {
+    const short = shortenPath(rawPath) || item.title || "写入文件";
+    const content = typeof args?.Content === "string" ? args.Content : (typeof args?.content === "string" ? args.content : "");
+    const lines = countLines(content);
+    const opLabel = args?.Append ? "追加" : args?.Overwrite ? "覆写" : "新建";
+    const meta = lines ? `${opLabel} · ${lines} 行` : opLabel;
+    return {
+      mode: "write",
+      badge: "写入",
+      badgeClass: "write",
+      title: short,
+      titleClass: "mono",
+      tooltip: rawPath || short,
+      metaHtml: `<span class="tool-meta-pill">${escapeHtml(meta)}</span>`,
+      rawPath,
+      content,
+      opLabel,
+      lines,
+    };
+  }
+
+  const cmdText = args?.CommandLine ?? args?.command ?? args?.cmd ?? "";
+  if (name === "run_command" || (kind === "execute" && typeof cmdText === "string" && cmdText.length > 0)) {
+    const summaryText = typeof args?.toolSummary === "string" && args.toolSummary.trim()
+      ? args.toolSummary.trim()
+      : "";
+    const firstLine = String(cmdText || item.title || "").trim().split("\n")[0].trim();
+    const { exitCode } = parseCommandOutput(item.output, item.exitCode);
+    let metaHtml = "";
+    if (exitCode !== null) {
+      const bad = exitCode !== 0;
+      metaHtml = `<span class="tool-meta-pill${bad ? " error" : ""}">exit ${exitCode}</span>`;
+    }
+    return {
+      mode: "command",
+      badge: "命令",
+      badgeClass: "exec",
+      title: summaryText || firstLine || "执行命令",
+      titleClass: summaryText ? "" : "mono",
+      tooltip: cmdText || item.title || "",
+      metaHtml,
+      cmdText: String(cmdText || ""),
+    };
+  }
+
+  if (name === "update_steps" || name === "update_plan" || name === "todowrite" || name === "todo_write") {
+    let rawSteps = args?.steps ?? args?.todos ?? args?.entries ?? [];
+    if (typeof rawSteps === "string") {
+      try { rawSteps = JSON.parse(rawSteps); } catch { rawSteps = []; }
+    }
+    const steps = Array.isArray(rawSteps)
+      ? rawSteps.map((s) => ({
+          text: String(s?.title ?? s?.content ?? s?.text ?? "").trim() || "未命名步骤",
+          status: normalizePlanStatus(s?.status),
+        }))
+      : [];
+    const done = steps.filter((s) => s.status === "completed").length;
+    const active = steps.find((s) => s.status === "in_progress");
+    return {
+      mode: "steps",
+      badge: "清单",
+      badgeClass: "agent",
+      title: active ? active.text : done === steps.length && steps.length ? "任务清单已完成" : "更新任务清单",
+      titleClass: "",
+      tooltip: "更新任务清单",
+      metaHtml: steps.length ? `<span class="tool-meta-pill">${done} / ${steps.length}</span>` : "",
+      steps,
+    };
+  }
+
+  if (name === "call_mcp_tool") {
+    const server = String(args?.ServerName || "").trim();
+    const tool = String(args?.ToolName || "").trim();
+    const mcpArgs = args?.Arguments && typeof args.Arguments === "object" ? args.Arguments : null;
+    const hint = mcpArgs?.name || mcpArgs?.topic || mcpArgs?.query || mcpArgs?.section || mcpArgs?.scope || "";
+    const title = [tool || item.title || "MCP 调用", hint ? String(hint) : ""].filter(Boolean).join(" · ");
+    return {
+      mode: "mcp",
+      badge: "MCP",
+      badgeClass: "mcp",
+      title,
+      titleClass: "",
+      tooltip: server ? `${server} / ${tool}` : title,
+      metaHtml: server ? `<span class="tool-meta-pill">${escapeHtml(server)}</span>` : "",
+      server,
+      tool,
+      mcpArgs,
+    };
+  }
+
+  if (name === "search_web" || name === "grep_search" || name === "find_by_name" || kind === "search") {
+    const q = args?.query || args?.Query || args?.Pattern || item.title || name;
+    return {
+      mode: "generic",
+      badge: "搜索",
+      badgeClass: "search",
+      title: String(q),
+      titleClass: "",
+      tooltip: String(q),
+      metaHtml: "",
+    };
+  }
+
+  if (name === "invoke_subagent" || name === "send_message" || name === "manage_subagents") {
+    const role = args?.Role || args?.TypeName || args?.Action || item.title || name;
+    return {
+      mode: "generic",
+      badge: "子代理",
+      badgeClass: "agent",
+      title: String(role),
+      titleClass: "",
+      tooltip: String(role),
+      metaHtml: "",
+    };
+  }
+
+  return {
+    mode: "generic",
+    badge: "工具",
+    badgeClass: "other",
+    title: item.title || item.name || "工具调用",
+    titleClass: "",
+    tooltip: item.title || item.name || "",
+    metaHtml: item.name && item.title && !item.title.includes(item.name)
+      ? `<span class="tool-meta-pill">${escapeHtml(item.name)}</span>`
+      : "",
+  };
+}
+
+function makeCopyBtn(rawText) {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "msg-action-btn";
-  btn.title = "回溯到此处，清除之后跑偏的上下文";
-  btn.innerHTML =
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' +
-    "<span>回溯</span>";
-  btn.addEventListener("click", () => rewindToMessage(wrap.dataset.itemId || messageId));
-  actions.appendChild(btn);
-  wrap.appendChild(actions);
+  btn.className = "copy-code-btn";
+  btn.dataset.copy = rawText;
+  btn.textContent = "复制";
+  return btn;
+}
+
+function makeFileBar(rawPath, pills = [], copyText = null) {
+  const bar = document.createElement("div");
+  bar.className = "tool-file-bar";
+  const pathEl = document.createElement("span");
+  pathEl.className = "tool-file-path";
+  pathEl.textContent = shortenPath(rawPath) || rawPath || "";
+  pathEl.title = rawPath || "";
+  bar.appendChild(pathEl);
+
+  const right = document.createElement("div");
+  right.className = "tool-file-bar-right";
+  for (const p of pills) {
+    if (!p) continue;
+    const pill = document.createElement("span");
+    pill.className = `tool-meta-pill${p.cls ? ` ${p.cls}` : ""}`;
+    pill.textContent = p.text;
+    right.appendChild(pill);
+  }
+  if (typeof copyText === "string" && copyText.length > 0) {
+    right.appendChild(makeCopyBtn(copyText));
+  }
+  bar.appendChild(right);
+  return bar;
+}
+
+function renderKeyValueArgs(container, obj) {
+  const entries = Object.entries(obj || {}).filter(([, v]) => v !== undefined && v !== null && v !== "");
+  if (!entries.length) return;
+  const kv = document.createElement("div");
+  kv.className = "tool-kv-list";
+  for (const [k, v] of entries) {
+    const row = document.createElement("div");
+    row.className = "tool-kv-row";
+    const key = document.createElement("span");
+    key.className = "tool-kv-key";
+    key.textContent = k;
+    row.appendChild(key);
+
+    if (typeof v === "string" && (v.includes("\n") || v.length > 140)) {
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre";
+      pre.textContent = v.length > 4000 ? `${v.slice(0, 4000)}\n…(已截断)` : v;
+      row.classList.add("block");
+      row.appendChild(pre);
+    } else if (typeof v === "object") {
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre";
+      const s = JSON.stringify(v, null, 2);
+      pre.textContent = s.length > 4000 ? `${s.slice(0, 4000)}\n…(已截断)` : s;
+      row.classList.add("block");
+      row.appendChild(pre);
+    } else {
+      const val = document.createElement("span");
+      val.className = "tool-kv-val";
+      val.textContent = String(v);
+      row.appendChild(val);
+    }
+    kv.appendChild(row);
+  }
+  container.appendChild(kv);
+}
+
+function formatReadableOutput(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return "";
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      // Unwrap common workspace-memory single/multi document payloads for readability.
+      if (parsed && Array.isArray(parsed.results) && parsed.results.length > 0 && parsed.results.every((r) => typeof r?.text === "string")) {
+        return parsed.results
+          .map((r) => {
+            const head = [r.scope, r.name, r.section].filter(Boolean).join(" · ");
+            return head ? `[${head}]\n${r.text}` : r.text;
+          })
+          .join("\n\n---\n\n");
+      }
+      if (parsed && typeof parsed.text === "string" && Object.keys(parsed).length <= 8) {
+        const meta = Object.entries(parsed)
+          .filter(([k]) => k !== "text")
+          .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
+          .join(" · ");
+        return meta ? `${meta}\n\n${parsed.text}` : parsed.text;
+      }
+      return JSON.stringify(parsed, null, 2);
+    } catch {
+      // Keep original text if not valid JSON.
+    }
+  }
+  return String(rawText).replace(/\r\n/g, "\n");
+}
+
+function renderToolBody(body, item, info) {
+  body.innerHTML = "";
+  const isError = item.status === "failed" || item.status === "error";
+
+  if (info.mode === "read") {
+    const parsed = parseReadOutput(item.output);
+    const pills = parsed.header ? [{ text: parsed.header }] : [];
+    body.appendChild(makeFileBar(info.rawPath, pills, parsed.body || null));
+    if (parsed.body) {
+      const pre = document.createElement("pre");
+      pre.className = `tool-pre tool-code-pre${isError ? " error" : ""}`;
+      pre.textContent = parsed.body.length > 8000 ? `${parsed.body.slice(0, 8000)}\n…(已截断)` : parsed.body;
+      body.appendChild(pre);
+    }
+    return;
+  }
+
+  if (info.mode === "edit") {
+    const hunks = info.hunks || [];
+    const pills = hunks.length > 1 ? [{ text: `${hunks.length} 处修改` }] : [];
+    body.appendChild(makeFileBar(info.rawPath, pills));
+
+    hunks.forEach((h, idx) => {
+      if (hunks.length > 1) {
+        const label = document.createElement("div");
+        label.className = "tool-section-label";
+        label.textContent = `修改 #${idx + 1}`;
+        body.appendChild(label);
+      }
+      const { ops } = computeLineDiff(h.target, h.replacement);
+      const compact = collapseContextOps(ops, 2);
+      const diffBox = document.createElement("div");
+      diffBox.className = "diff-view";
+      const maxLines = 180;
+      const shown = compact.slice(0, maxLines);
+      for (const op of shown) {
+        const lineEl = document.createElement("div");
+        if (op.type === "skip") {
+          lineEl.className = "diff-line skip";
+          lineEl.textContent = `⋯ 省略 ${op.count} 行未变更代码 ⋯`;
+        } else {
+          lineEl.className = `diff-line ${op.type}`;
+          const sign = document.createElement("span");
+          sign.className = "diff-sign";
+          sign.textContent = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
+          const code = document.createElement("span");
+          code.className = "diff-code";
+          code.textContent = op.text || " ";
+          lineEl.appendChild(sign);
+          lineEl.appendChild(code);
+        }
+        diffBox.appendChild(lineEl);
+      }
+      if (compact.length > maxLines) {
+        const more = document.createElement("div");
+        more.className = "diff-line skip";
+        more.textContent = `⋯ 还有 ${compact.length - maxLines} 行已省略 ⋯`;
+        diffBox.appendChild(more);
+      }
+      body.appendChild(diffBox);
+    });
+
+    if (item.output && item.output.trim() && item.output.trim() !== "{}") {
+      const pre = document.createElement("pre");
+      pre.className = `tool-pre${isError ? " error" : ""}`;
+      pre.textContent = item.output.length > 4000 ? `${item.output.slice(0, 4000)}\n…(已截断)` : item.output;
+      body.appendChild(pre);
+    }
+    return;
+  }
+
+  if (info.mode === "write") {
+    const content = info.content || "";
+    body.appendChild(
+      makeFileBar(
+        info.rawPath,
+        [{ text: info.opLabel }, info.lines ? { text: `${info.lines} 行` } : null],
+        content,
+      ),
+    );
+    if (content) {
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre tool-code-pre";
+      pre.textContent = content.length > 8000 ? `${content.slice(0, 8000)}\n…(已截断，共 ${info.lines} 行)` : content;
+      body.appendChild(pre);
+    }
+    if (item.output && item.output.trim() && item.output.trim() !== "{}") {
+      const pre = document.createElement("pre");
+      pre.className = `tool-pre${isError ? " error" : ""}`;
+      pre.textContent = item.output.length > 4000 ? `${item.output.slice(0, 4000)}\n…(已截断)` : item.output;
+      body.appendChild(pre);
+    }
+    return;
+  }
+
+  if (info.mode === "command") {
+    if (info.cmdText) {
+      const cmdWrap = document.createElement("div");
+      cmdWrap.className = "tool-cmd-box";
+      const head = document.createElement("div");
+      head.className = "tool-subhead";
+      head.innerHTML = '<span>命令</span>';
+      head.appendChild(makeCopyBtn(info.cmdText));
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre tool-cmd-pre";
+      pre.textContent = `$ ${info.cmdText}`;
+      cmdWrap.appendChild(head);
+      cmdWrap.appendChild(pre);
+      body.appendChild(cmdWrap);
+    }
+    const parsed = parseCommandOutput(item.output, item.exitCode);
+    if (parsed.body || parsed.exitCode !== null) {
+      const head = document.createElement("div");
+      head.className = "tool-subhead";
+      const left = document.createElement("span");
+      left.textContent = "输出";
+      head.appendChild(left);
+      if (parsed.exitCode !== null) {
+        const codePill = document.createElement("span");
+        codePill.className = `tool-meta-pill${parsed.exitCode !== 0 ? " error" : ""}`;
+        codePill.textContent = `exit ${parsed.exitCode}`;
+        head.appendChild(codePill);
+      }
+      body.appendChild(head);
+      if (parsed.body) {
+        const pre = document.createElement("pre");
+        pre.className = `tool-pre${parsed.exitCode !== null && parsed.exitCode !== 0 ? " error" : ""}`;
+        pre.textContent = parsed.body.length > 6000 ? `${parsed.body.slice(0, 6000)}\n…(已截断)` : parsed.body;
+        body.appendChild(pre);
+      }
+    }
+    return;
+  }
+
+  if (info.mode === "steps") {
+    const list = document.createElement("ul");
+    list.className = "plan-list tool-steps-list";
+    for (const s of info.steps || []) {
+      const li = document.createElement("li");
+      li.className = `plan-entry ${s.status}`;
+      const icon = document.createElement("span");
+      icon.className = "plan-icon";
+      icon.textContent = planStatusIcon(s.status);
+      const text = document.createElement("span");
+      text.className = "plan-entry-text";
+      text.textContent = s.text;
+      li.appendChild(icon);
+      li.appendChild(text);
+      list.appendChild(li);
+    }
+    body.appendChild(list);
+    return;
+  }
+
+  if (info.mode === "mcp") {
+    if (info.mcpArgs && Object.keys(info.mcpArgs).length) {
+      const head = document.createElement("div");
+      head.className = "tool-section-label";
+      head.textContent = "参数";
+      body.appendChild(head);
+      renderKeyValueArgs(body, info.mcpArgs);
+    }
+    if (item.output) {
+      const head = document.createElement("div");
+      head.className = "tool-section-label";
+      head.textContent = "返回";
+      body.appendChild(head);
+      const formatted = formatReadableOutput(item.output);
+      const pre = document.createElement("pre");
+      pre.className = `tool-pre${isError ? " error" : ""}`;
+      pre.textContent = formatted.length > 6000 ? `${formatted.slice(0, 6000)}\n…(已截断)` : formatted;
+      body.appendChild(pre);
+    }
+    return;
+  }
+
+  // Generic tool view
+  if (item.args !== null && item.args !== undefined) {
+    const label = document.createElement("div");
+    label.className = "tool-section-label";
+    label.textContent = "参数";
+    body.appendChild(label);
+    if (typeof item.args === "object" && !Array.isArray(item.args)) {
+      renderKeyValueArgs(body, item.args);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre";
+      pre.textContent = typeof item.args === "string" ? item.args : JSON.stringify(item.args, null, 2);
+      body.appendChild(pre);
+    }
+  }
+  if (item.output) {
+    const label = document.createElement("div");
+    label.className = "tool-section-label";
+    label.textContent = "输出";
+    body.appendChild(label);
+    const formatted = formatReadableOutput(item.output);
+    const pre = document.createElement("pre");
+    pre.className = `tool-pre${isError ? " error" : ""}`;
+    pre.textContent = formatted.length > 6000 ? `${formatted.slice(0, 6000)}\n…(已截断)` : formatted;
+    body.appendChild(pre);
+  }
+}
+
+// Messages rendering (incremental updates per item ID)
+function syncUserMeta(wrap, item) {
+  let meta = wrap.querySelector(".msg-user-actions");
+  if (!meta) {
+    meta = document.createElement("div");
+    meta.className = "msg-user-actions";
+    wrap.appendChild(meta);
+  }
+  const existingTime = meta.querySelector("time.msg-time");
+  const label = formatMessageTime(item.timestamp);
+  if (label) {
+    if (existingTime) {
+      existingTime.dateTime = item.timestamp;
+      existingTime.title = formatFullTime(item.timestamp);
+      existingTime.textContent = label;
+    } else {
+      const t = buildTimeEl(item.timestamp, "msg-time");
+      if (t) meta.prepend(t);
+    }
+  }
+  if (item.id && item.id !== "__optimistic__" && !meta.querySelector(".msg-action-btn")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-action-btn";
+    btn.title = "回溯到此处，清除之后跑偏的上下文";
+    btn.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>' +
+      "<span>回溯</span>";
+    btn.addEventListener("click", () => rewindToMessage(wrap.dataset.itemId || item.id));
+    meta.appendChild(btn);
+  }
 }
 
 function buildItemElement(item) {
@@ -815,7 +1580,10 @@ function buildItemElement(item) {
 function updateItemElement(wrap, item) {
   if (item.type === "user") {
     let bubble = wrap.querySelector(".msg-user");
-    if (bubble && bubble.dataset.rendered === "1") return;
+    if (bubble && bubble.dataset.rendered === "1") {
+      syncUserMeta(wrap, item);
+      return;
+    }
     if (!bubble) {
       wrap.innerHTML = "";
       bubble = document.createElement("div");
@@ -841,10 +1609,7 @@ function updateItemElement(wrap, item) {
       bubble.appendChild(textDiv);
     }
     bubble.dataset.rendered = "1";
-
-    if (item.id && item.id !== "__optimistic__" && !wrap.querySelector(".msg-user-actions")) {
-      appendUserActions(wrap, item.id);
-    }
+    syncUserMeta(wrap, item);
     return;
   }
 
@@ -863,6 +1628,25 @@ function updateItemElement(wrap, item) {
     }
     body.classList.toggle("streaming", Boolean(item.streaming));
     body.innerHTML = renderMarkdown(item.text || "");
+
+    const label = formatMessageTime(item.timestamp);
+    if (label) {
+      let meta = wrap.querySelector(".msg-assistant-meta");
+      if (!meta) {
+        meta = document.createElement("div");
+        meta.className = "msg-assistant-meta";
+        wrap.appendChild(meta);
+      }
+      let t = meta.querySelector("time.msg-time");
+      if (!t) {
+        t = buildTimeEl(item.timestamp, "msg-time");
+        if (t) meta.appendChild(t);
+      } else {
+        t.dateTime = item.timestamp;
+        t.title = formatFullTime(item.timestamp);
+        t.textContent = label;
+      }
+    }
     return;
   }
 
@@ -880,9 +1664,13 @@ function updateItemElement(wrap, item) {
       wrap.appendChild(details);
     }
     const summary = details.querySelector("summary");
-    summary.innerHTML = item.streaming
-      ? '<span class="pulse-dot"></span><span>思考中…</span>'
-      : "<span>💭 思考过程</span>";
+    const tsLabel = formatMessageTime(item.timestamp);
+    const tsHtml = tsLabel
+      ? `<time class="card-time" datetime="${escapeHtml(item.timestamp)}" title="${escapeHtml(formatFullTime(item.timestamp))}">${escapeHtml(tsLabel)}</time>`
+      : "";
+    summary.innerHTML =
+      (item.streaming ? '<span class="pulse-dot"></span><span>思考中…</span>' : "<span>💭 思考过程</span>") +
+      `<span class="card-summary-spacer"></span>${tsHtml}<span class="card-caret">▾</span>`;
     details.querySelector(".thought-body").textContent = item.text || "";
     return;
   }
@@ -900,39 +1688,37 @@ function updateItemElement(wrap, item) {
       details.appendChild(body);
       wrap.appendChild(details);
     }
-    const status = item.status || "in_progress";
+    const status = String(item.status || "in_progress").toLowerCase();
+    const info = describeToolCall(item);
+    const statusHtml =
+      status === "completed"
+        ? '<span class="tool-state completed" title="已完成">✓</span>'
+        : status === "failed" || status === "error"
+          ? '<span class="tool-state failed" title="失败">✕</span>'
+          : '<span class="pulse-dot" title="执行中"></span>';
+    const tsLabel = formatMessageTime(item.timestamp);
+    const tsHtml = tsLabel
+      ? `<time class="card-time" datetime="${escapeHtml(item.timestamp)}" title="${escapeHtml(formatFullTime(item.timestamp))}">${escapeHtml(tsLabel)}</time>`
+      : "";
+
     const summary = details.querySelector("summary");
     summary.innerHTML =
-      `<span class="tool-status ${escapeHtml(status)}">${escapeHtml(status)}</span>` +
-      `<span class="tool-title">${escapeHtml(item.title || item.name || "工具调用")}</span>`;
+      `${statusHtml}` +
+      `<span class="tool-badge ${escapeHtml(info.badgeClass)}">${escapeHtml(info.badge)}</span>` +
+      `<span class="tool-title${info.titleClass ? ` ${info.titleClass}` : ""}" title="${escapeHtml(info.tooltip)}">${escapeHtml(info.title)}</span>` +
+      `<span class="tool-summary-right">${info.metaHtml}${tsHtml}<span class="card-caret">▾</span></span>`;
 
     const body = details.querySelector(".tool-body");
-    body.innerHTML = "";
-    if (item.args !== null && item.args !== undefined) {
-      const label = document.createElement("div");
-      label.className = "tool-section-label";
-      label.textContent = "参数";
-      const pre = document.createElement("pre");
-      pre.className = "tool-pre";
-      pre.textContent = typeof item.args === "string" ? item.args : JSON.stringify(item.args, null, 2);
-      body.appendChild(label);
-      body.appendChild(pre);
-    }
-    if (item.output) {
-      const label = document.createElement("div");
-      label.className = "tool-section-label";
-      label.textContent = "输出";
-      const pre = document.createElement("pre");
-      pre.className = "tool-pre";
-      pre.textContent = item.output.length > 6000 ? `${item.output.slice(0, 6000)}\n…(已截断)` : item.output;
-      body.appendChild(label);
-      body.appendChild(pre);
-    }
+    renderToolBody(body, item, info);
     return;
   }
 
   if (item.type === "error") {
-    wrap.innerHTML = `<div class="msg-error">${escapeHtml(item.text || "发生错误")}</div>`;
+    const tsLabel = formatMessageTime(item.timestamp);
+    const tsHtml = tsLabel
+      ? `<div class="msg-assistant-meta"><time class="msg-time" datetime="${escapeHtml(item.timestamp)}" title="${escapeHtml(formatFullTime(item.timestamp))}">${escapeHtml(tsLabel)}</time></div>`
+      : "";
+    wrap.innerHTML = `<div class="msg-error">${escapeHtml(item.text || "发生错误")}</div>${tsHtml}`;
   }
 }
 
@@ -1001,7 +1787,17 @@ function renderPermissions() {
     if (rawDetail) {
       const detail = document.createElement("pre");
       detail.className = "perm-detail";
-      detail.textContent = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail, null, 2);
+      if (typeof rawDetail === "string") {
+        detail.textContent = rawDetail;
+      } else if (typeof rawDetail?.CommandLine === "string") {
+        detail.textContent = `$ ${rawDetail.CommandLine}`;
+      } else if (typeof rawDetail?.cmd === "string") {
+        detail.textContent = `$ ${rawDetail.cmd}`;
+      } else if (typeof rawDetail?.Path === "string") {
+        detail.textContent = shortenPath(rawDetail.Path);
+      } else {
+        detail.textContent = JSON.stringify(rawDetail, null, 2);
+      }
       card.appendChild(detail);
     }
 
@@ -1071,6 +1867,7 @@ async function selectSession(sessionId, { reload = false } = {}) {
   try {
     const query = reload ? "?reload=1" : "";
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}${query}`);
+    state.planDismissedSig = "";
     state.snapshot = data.snapshot;
     renderHeaderMeta();
     renderPlan();
@@ -1427,7 +2224,13 @@ async function sendCurrentPrompt() {
   const empty = el.messages.querySelector(".empty-state");
   if (empty) empty.remove();
   removeOptimisticBubble();
-  const optNode = buildItemElement({ id: "__optimistic__", type: "user", text, images });
+  const optNode = buildItemElement({
+    id: "__optimistic__",
+    type: "user",
+    text,
+    images,
+    timestamp: new Date().toISOString(),
+  });
   optNode.dataset.optimistic = "1";
   const bubble = optNode.querySelector(".msg-user");
   if (bubble) {
@@ -1614,7 +2417,7 @@ function handleWsMessage(msg) {
         bubble.classList.remove("optimistic");
         bubble.querySelector(".msg-upload-status")?.remove();
       }
-      appendUserActions(optNode, msg.userItem.id);
+      syncUserMeta(optNode, msg.userItem);
       const list = state.snapshot.messages;
       if (!list.some((m) => m.id === msg.userItem.id)) list.push(msg.userItem);
     } else {
@@ -1653,15 +2456,17 @@ function handleWsMessage(msg) {
   if (msg.type === "session_update") {
     const delta = msg.snapshotDelta || {};
     const kind = msg.update?.sessionUpdate;
-    if (delta.item) upsertMessageItem(delta.item);
-    if (
-      kind === "agent_thought_chunk" ||
-      kind === "tool_call" ||
-      kind === "tool_call_update" ||
-      kind === "agent_message_chunk"
-    ) {
-      // The thought card, tool card, or streaming message already displays live progress.
-      setLiveStatus("");
+    if (delta.item) {
+      upsertMessageItem(delta.item);
+      if (
+        kind === "agent_thought_chunk" ||
+        kind === "tool_call" ||
+        kind === "tool_call_update" ||
+        kind === "agent_message_chunk"
+      ) {
+        // The thought card, tool card, or streaming message already displays live progress.
+        setLiveStatus("");
+      }
     }
     if (delta.configOptions) {
       state.snapshot.configOptions = delta.configOptions;

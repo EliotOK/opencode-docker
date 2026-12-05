@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expandRewindContextMessages, hydrateMessagesWithTranscriptImages } from "../agy-web/acp-bridge.js";
+import {
+  expandRewindContextMessages,
+  extractPlanEntriesFromToolCall,
+  hydrateMessagesWithTranscriptImages,
+} from "../agy-web/acp-bridge.js";
 import { startAgyWeb } from "../agy-web/server.js";
 
 const MOCK_ACP_SCRIPT = `
@@ -167,6 +171,77 @@ async function handle(msg) {
               { content: "Implement feature", status: "in_progress" },
               { content: "Run tests", status: "pending" },
             ],
+          },
+        },
+      });
+    }
+
+    if (textBlock.includes("EMIT_UPDATE_STEPS")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_steps_1",
+            name: "update_steps",
+            title: "Run update_steps",
+            kind: "other",
+            status: "in_progress",
+            args: {
+              steps: [
+                { status: "in_progress", title: "Step A" },
+                { status: "pending", title: "Step B" },
+              ],
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_steps_1",
+            status: "completed",
+            rawOutput: "OK",
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_cmd_1",
+            name: "run_command",
+            title: "echo hello",
+            kind: "execute",
+            status: "completed",
+            args: { CommandLine: "echo hello", toolSummary: "Say hello" },
+            rawOutput: { output: "Command exited with code 0.\\n\\nCommand output:\\nhello\\n", exit_code: 0 },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_edit_1",
+            name: "edit_file",
+            title: "File demo.js",
+            kind: "edit",
+            status: "completed",
+            args: { Path: "/tmp/ws/demo.js", Target: "const a = 1;", Replacement: "const a = 2;" },
+            rawOutput: {},
           },
         },
       });
@@ -902,6 +977,156 @@ fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
     expect(ghostDel.status).toBe(200);
     const listAfterGhost = await (await fetch(url("/api/sessions"), { headers: auth })).json();
     expect(listAfterGhost.sessions.some((s) => s.sessionId === "ses_existing")).toBe(false);
+
+    ws.close();
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-web maps update_steps to plan dock, unwraps tool outputs, and hydrates transcript timestamps", async () => {
+  // Unit check: stringified steps and todos aliases
+  expect(
+    extractPlanEntriesFromToolCall({
+      args: { steps: JSON.stringify([{ title: "One", status: "done" }, { title: "Two", status: "in_progress" }]) },
+    }),
+  ).toEqual([
+    { content: "One", status: "done" },
+    { content: "Two", status: "in_progress" },
+  ]);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-ui-improvements-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+
+  // Unit check: transcript hydration restores user, thought, tool, and assistant timestamps
+  const brainRoot = path.join(dir, "brain");
+  const histSid = "ses_ts_check";
+  const logsDir = path.join(brainRoot, histSid, ".system_generated", "logs");
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    path.join(logsDir, "transcript.jsonl"),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-03T09:10:00Z",
+        content: "<USER_REQUEST>\nFirst question\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-03T09:10:05Z",
+        thinking: "Checking files first",
+        tool_calls: [
+          { name: "update_steps", args: { steps: [] } },
+          { name: "read_file", args: { Path: "/tmp/a.js" } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-03T09:10:18Z",
+        content: "Here is the answer.",
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const hydrated = hydrateMessagesWithTranscriptImages(
+    [
+      { id: "m1", type: "user", text: "First question", timestamp: "2026-12-04T16:00:00Z" },
+      { id: "m2", type: "thought", text: "Checking files first", timestamp: "2026-12-04T16:00:00Z" },
+      { id: "m3", type: "tool", name: "read_file", timestamp: "2026-12-04T16:00:00Z" },
+      { id: "m4", type: "assistant", text: "Here is the answer.", timestamp: "2026-12-04T16:00:00Z" },
+    ],
+    brainRoot,
+    histSid,
+  );
+  expect(hydrated.map((m) => [m.type, m.timestamp])).toEqual([
+    ["user", "2026-12-03T09:10:00Z"],
+    ["thought", "2026-12-03T09:10:05Z"],
+    ["tool", "2026-12-03T09:10:05Z"],
+    ["assistant", "2026-12-03T09:10:18Z"],
+  ]);
+
+  // Unit check: rewind timestamp tag preserved and stripped cleanly
+  const expanded = expandRewindContextMessages([
+    {
+      id: "u-rewound",
+      type: "user",
+      timestamp: "2026-12-04T12:00:00Z",
+      text:
+        "<!-- agy-web-rewind-context -->\n" +
+        "以下是回溯节点之前的对话历史：\n\n" +
+        "User:\n<!-- agy-web-ts: 2026-12-03T09:10:00Z -->\nEarlier Q\n\n---\n\n" +
+        "Assistant:\n<!-- agy-web-ts: 2026-12-03T09:10:20Z -->\nEarlier A\n" +
+        "<!-- /agy-web-rewind-context -->\n\nNew Q",
+    },
+  ]);
+  expect(expanded.map((m) => [m.type, m.text, m.timestamp])).toEqual([
+    ["user", "Earlier Q", "2026-12-03T09:10:00Z"],
+    ["assistant", "Earlier A", "2026-12-03T09:10:20Z"],
+    ["divider", "已回溯至此 · 后续内容已清除", "2026-12-04T12:00:00Z"],
+    ["user", "New Q", "2026-12-04T12:00:00Z"],
+  ]);
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    brainRoot,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    const created = await (
+      await fetch(url("/api/sessions"), {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const sid = created.snapshot.sessionId;
+
+    const wsUrl = url(`/ws?sessionId=${sid}`).toString().replace(/^http/, "ws");
+    const ws = new WebSocket(wsUrl, { headers: auth });
+    await new Promise((res, rej) => { ws.addEventListener("open", res); ws.addEventListener("error", rej); });
+
+    const wsMsgs = [];
+    const done = new Promise((res) => {
+      ws.addEventListener("message", (ev) => {
+        const m = JSON.parse(String(ev.data));
+        wsMsgs.push(m);
+        if (m.type === "turn_end" && m.sessionId === sid) res(m);
+      });
+    });
+
+    await fetch(url(`/api/sessions/${sid}/prompt`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Run EMIT_UPDATE_STEPS" }),
+    });
+    await done;
+
+    // update_steps streamed as plan delta and suppressed from tool cards
+    expect(wsMsgs.some((m) => m.type === "session_update" && Array.isArray(m.snapshotDelta?.plan))).toBe(true);
+    const snap = await (await fetch(url(`/api/sessions/${sid}`), { headers: auth })).json();
+    expect(snap.snapshot.plan).toEqual([
+      { content: "Step A", status: "in_progress" },
+      { content: "Step B", status: "pending" },
+    ]);
+    expect(snap.snapshot.messages.some((m) => m.name === "update_steps")).toBe(false);
+
+    // run_command output unwrapped cleanly with exitCode; edit_file empty {} suppressed
+    const cmdTool = snap.snapshot.messages.find((m) => m.name === "run_command");
+    expect(cmdTool.exitCode).toBe(0);
+    expect(cmdTool.output).toBe("Command exited with code 0.\n\nCommand output:\nhello\n");
+    const editTool = snap.snapshot.messages.find((m) => m.name === "edit_file");
+    expect(editTool.output).toBe("");
 
     ws.close();
   } finally {

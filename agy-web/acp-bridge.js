@@ -8,7 +8,77 @@ const QUOTA_CACHE_TTL_MS = 30_000;
 const REWIND_CTX_START = "<!-- agy-web-rewind-context -->";
 const REWIND_CTX_END = "<!-- /agy-web-rewind-context -->";
 const REWIND_MEDIA_RE = /<!--\s*agy-web-media:\s*(\[[\s\S]*?\])\s*-->/;
+const REWIND_TS_RE = /<!--\s*agy-web-ts:\s*([^\s>]+)\s*-->/;
 const MAX_REWIND_CONTEXT_CHARS = 24_000;
+const PLAN_TOOL_NAMES = new Set([
+  "update_steps",
+  "update_plan",
+  "todowrite",
+  "todo_write",
+  "write_todos",
+]);
+
+function isPlanToolUpdate(update) {
+  const name = String(update?.name || "").trim().toLowerCase();
+  if (name && PLAN_TOOL_NAMES.has(name)) return true;
+  if (!name && typeof update?.title === "string") {
+    return /^(?:run\s+)?(?:update_steps|update_plan|todowrite|todo_write|write_todos)\b/i.test(update.title.trim());
+  }
+  return false;
+}
+
+export function extractPlanEntriesFromToolCall(update) {
+  const args = update?.args ?? update?.rawInput;
+  if (!args || typeof args !== "object") return null;
+  let raw = args.steps ?? args.todos ?? args.entries ?? args.items;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(raw)) return null;
+  return raw
+    .filter((e) => e && typeof e === "object")
+    .map((e) => ({
+      content: String(e.title ?? e.content ?? e.text ?? e.label ?? "").trim() || "未命名步骤",
+      status: String(e.status || "pending").trim().toLowerCase(),
+      ...(e.priority ? { priority: String(e.priority) } : {}),
+    }));
+}
+
+function extractToolOutput(update) {
+  const raw = update?.rawOutput;
+  if (typeof raw === "string") return raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (typeof raw.output === "string") return raw.output;
+    if (typeof raw.stdout === "string" || typeof raw.stderr === "string") {
+      return [raw.stdout, raw.stderr].filter(Boolean).join("\n");
+    }
+    if (typeof raw.text === "string") return raw.text;
+    if (typeof raw.content === "string") return raw.content;
+    if (Object.keys(raw).length === 0) return extractText(update?.content);
+    return JSON.stringify(raw, null, 2);
+  }
+  if (raw !== undefined && raw !== null) {
+    return JSON.stringify(raw, null, 2);
+  }
+  return extractText(update?.content);
+}
+
+function extractToolExitCode(update, outputText) {
+  const raw = update?.rawOutput;
+  if (raw && typeof raw === "object") {
+    if (typeof raw.exit_code === "number") return raw.exit_code;
+    if (typeof raw.exitCode === "number") return raw.exitCode;
+  }
+  if (typeof outputText === "string") {
+    const m = outputText.match(/^Command exited with code (-?\d+)\./m);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
 
 async function runSubcommand(cmd, { cwd, env, timeoutMs = 20_000 } = {}) {
   const proc = Bun.spawn(cmd, {
@@ -120,6 +190,15 @@ export function expandRewindContextMessages(messages, sessionId = "") {
       }
       if (!type) continue;
 
+      let reconstructedTs = item.timestamp || new Date().toISOString();
+      const tsMatch = body.match(REWIND_TS_RE);
+      if (tsMatch) {
+        body = body.replace(REWIND_TS_RE, "").trim();
+        if (!Number.isNaN(Date.parse(tsMatch[1]))) {
+          reconstructedTs = tsMatch[1];
+        }
+      }
+
       let images = [];
       if (type === "user") {
         const mediaMatch = body.match(REWIND_MEDIA_RE);
@@ -153,7 +232,7 @@ export function expandRewindContextMessages(messages, sessionId = "") {
         text: body,
         images,
         streaming: false,
-        timestamp: item.timestamp || new Date().toISOString(),
+        timestamp: reconstructedTs,
       });
       reconstructedCount++;
     }
@@ -179,8 +258,13 @@ export function expandRewindContextMessages(messages, sessionId = "") {
 function buildRewindContext(priorMessages) {
   const turns = [];
   for (const m of priorMessages) {
+    const tsTag =
+      typeof m.timestamp === "string" && !Number.isNaN(Date.parse(m.timestamp))
+        ? `<!-- agy-web-ts: ${m.timestamp} -->`
+        : "";
     if (m.type === "user") {
       const parts = [];
+      if (tsTag) parts.push(tsTag);
       if (Array.isArray(m.images) && m.images.length) {
         parts.push(`[附带 ${m.images.length} 张图片]`);
         const filenames = m.images
@@ -191,9 +275,10 @@ function buildRewindContext(priorMessages) {
         }
       }
       if (m.text?.trim()) parts.push(m.text.trim());
-      if (parts.length) turns.push(`User:\n${parts.join("\n")}`);
+      if (parts.length > (tsTag ? 1 : 0)) turns.push(`User:\n${parts.join("\n")}`);
     } else if (m.type === "assistant" && m.text?.trim()) {
-      turns.push(`Assistant:\n${m.text.trim()}`);
+      const body = tsTag ? `${tsTag}\n${m.text.trim()}` : m.text.trim();
+      turns.push(`Assistant:\n${body}`);
     }
   }
   if (!turns.length) return "";
@@ -309,7 +394,7 @@ function copyPriorImagesToSession(priorMessages, brainRoot, sourceSessionId, tar
   });
 }
 
-function parseTranscriptUserTurns(brainRoot, sessionId) {
+function parseTranscriptTurns(brainRoot, sessionId) {
   if (!brainRoot || !/^[\w-]+$/.test(sessionId)) return [];
   const transcriptPath = path.join(brainRoot, sessionId, ".system_generated", "logs", "transcript.jsonl");
   if (!fs.existsSync(transcriptPath)) return [];
@@ -320,6 +405,7 @@ function parseTranscriptUserTurns(brainRoot, sessionId) {
     return [];
   }
   const turns = [];
+  let currentTurn = null;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let entry;
@@ -328,30 +414,58 @@ function parseTranscriptUserTurns(brainRoot, sessionId) {
     } catch {
       continue;
     }
-    if (entry?.type !== "USER_INPUT" || typeof entry.content !== "string") continue;
-    const reqMatch = entry.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-    const rawText = reqMatch ? reqMatch[1].trim() : "";
-    const stripped = stripRewindContextWrapper(rawText);
-    const text = stripped === "(见附带图片)" ? "" : stripped;
-    const mediaRegex = /\/\.user_uploaded\/([\w.-]+)/g;
-    const files = [];
-    let m;
-    while ((m = mediaRegex.exec(entry.content)) !== null) {
-      files.push(m[1]);
+    const createdAt = typeof entry?.created_at === "string" && !Number.isNaN(Date.parse(entry.created_at))
+      ? entry.created_at
+      : "";
+    if (entry?.type === "USER_INPUT" && typeof entry.content === "string") {
+      const reqMatch = entry.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+      const rawText = reqMatch ? reqMatch[1].trim() : "";
+      const stripped = stripRewindContextWrapper(rawText);
+      const text = stripped === "(见附带图片)" ? "" : stripped;
+      const mediaRegex = /\/\.user_uploaded\/([\w.-]+)/g;
+      const files = [];
+      let m;
+      while ((m = mediaRegex.exec(entry.content)) !== null) {
+        files.push(m[1]);
+      }
+      currentTurn = {
+        stepIndex: entry.step_index ?? turns.length,
+        createdAt,
+        text,
+        files,
+        thoughts: [],
+        tools: [],
+        assistants: [],
+      };
+      turns.push(currentTurn);
+    } else if (entry?.type === "PLANNER_RESPONSE" && currentTurn) {
+      if (typeof entry.thinking === "string" && entry.thinking.trim()) {
+        currentTurn.thoughts.push({
+          createdAt,
+          prefix: entry.thinking.trim().slice(0, 80),
+        });
+      }
+      if (Array.isArray(entry.tool_calls)) {
+        for (const tc of entry.tool_calls) {
+          const name = String(tc?.name || "").trim();
+          if (name && PLAN_TOOL_NAMES.has(name.toLowerCase())) continue;
+          currentTurn.tools.push({ createdAt, name });
+        }
+      }
+      if (typeof entry.content === "string" && entry.content.trim()) {
+        currentTurn.assistants.push({
+          createdAt,
+          prefix: entry.content.trim().slice(0, 80),
+        });
+      }
     }
-    turns.push({
-      stepIndex: entry.step_index ?? turns.length,
-      createdAt: entry.created_at || new Date().toISOString(),
-      text,
-      files,
-    });
   }
   return turns;
 }
 
 export function hydrateMessagesWithTranscriptImages(messages, brainRoot, sessionId) {
-  const turns = parseTranscriptUserTurns(brainRoot, sessionId);
-  if (!turns.some((t) => t.files.length > 0)) return messages;
+  const turns = parseTranscriptTurns(brainRoot, sessionId);
+  if (!turns.length) return messages;
 
   const toMediaImages = (files) =>
     files.map((filename) => ({
@@ -360,8 +474,9 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
       filename,
     }));
 
-  // Map transcript turns onto replayed user messages in order, inserting synthetic
-  // user bubbles for image-only turns that ACP session/load does not emit.
+  // Map transcript turns onto replayed messages in order, inserting synthetic
+  // user bubbles for image-only turns that ACP session/load does not emit,
+  // and restoring real historical timestamps from transcript entries.
   const out = [...messages];
   // Any transcript turns belong after a reconstructed rewind divider (if present).
   let searchFrom = 0;
@@ -372,6 +487,7 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
     }
   }
 
+  const anchors = [];
   for (const turn of turns) {
     if (turn.text) {
       let foundIdx = -1;
@@ -382,9 +498,17 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
         }
       }
       if (foundIdx >= 0) {
+        const patch = {};
         if (turn.files.length && (!out[foundIdx].images || out[foundIdx].images.length === 0)) {
-          out[foundIdx] = { ...out[foundIdx], images: toMediaImages(turn.files) };
+          patch.images = toMediaImages(turn.files);
         }
+        if (turn.createdAt) {
+          patch.timestamp = turn.createdAt;
+        }
+        if (Object.keys(patch).length) {
+          out[foundIdx] = { ...out[foundIdx], ...patch };
+        }
+        anchors.push({ turn, userIdx: foundIdx });
         searchFrom = foundIdx + 1;
       }
     } else if (turn.files.length > 0) {
@@ -408,10 +532,86 @@ export function hydrateMessagesWithTranscriptImages(messages, brainRoot, session
         text: "",
         images: toMediaImages(turn.files),
         streaming: false,
-        timestamp: turn.createdAt,
+        timestamp: turn.createdAt || new Date().toISOString(),
       };
       out.splice(insertAt, 0, synthetic);
+      anchors.push({ turn, userIdx: insertAt });
       searchFrom = insertAt + 1;
+    }
+  }
+
+  // Hydrate timestamps for thoughts, tools, and assistant replies within each matched turn.
+  for (let a = 0; a < anchors.length; a++) {
+    const { turn, userIdx } = anchors[a];
+    const endIdx = a + 1 < anchors.length ? anchors[a + 1].userIdx : out.length;
+    let thoughtCursor = 0;
+    let toolCursor = 0;
+    let assistantCursor = 0;
+
+    for (let i = userIdx + 1; i < endIdx; i++) {
+      const msg = out[i];
+      let matchedTs = "";
+
+      if (msg.type === "thought") {
+        const msgPrefix = String(msg.text || "").trim().slice(0, 60);
+        let found = -1;
+        if (msgPrefix) {
+          for (let j = thoughtCursor; j < turn.thoughts.length; j++) {
+            if (turn.thoughts[j].prefix && turn.thoughts[j].prefix.startsWith(msgPrefix.slice(0, 40))) {
+              found = j;
+              break;
+            }
+          }
+        }
+        if (found >= 0) {
+          matchedTs = turn.thoughts[found].createdAt;
+          thoughtCursor = found + 1;
+        } else if (thoughtCursor < turn.thoughts.length) {
+          matchedTs = turn.thoughts[thoughtCursor].createdAt;
+          thoughtCursor++;
+        }
+      } else if (msg.type === "tool") {
+        const msgName = String(msg.name || "");
+        let found = -1;
+        if (msgName) {
+          for (let j = toolCursor; j < turn.tools.length; j++) {
+            if (turn.tools[j].name === msgName) {
+              found = j;
+              break;
+            }
+          }
+        }
+        if (found >= 0) {
+          matchedTs = turn.tools[found].createdAt;
+          toolCursor = found + 1;
+        } else if (toolCursor < turn.tools.length) {
+          matchedTs = turn.tools[toolCursor].createdAt;
+          toolCursor++;
+        }
+      } else if (msg.type === "assistant") {
+        const msgPrefix = String(msg.text || "").trim().slice(0, 60);
+        let found = -1;
+        if (msgPrefix) {
+          for (let j = assistantCursor; j < turn.assistants.length; j++) {
+            if (turn.assistants[j].prefix && turn.assistants[j].prefix.startsWith(msgPrefix.slice(0, 40))) {
+              found = j;
+              break;
+            }
+          }
+        }
+        if (found >= 0) {
+          matchedTs = turn.assistants[found].createdAt;
+          assistantCursor = found + 1;
+        } else if (assistantCursor < turn.assistants.length) {
+          matchedTs = turn.assistants[assistantCursor].createdAt;
+          assistantCursor++;
+        }
+      }
+
+      const finalTs = matchedTs || turn.createdAt;
+      if (finalTs) {
+        out[i] = { ...msg, timestamp: finalTs };
+      }
     }
   }
 
@@ -745,6 +945,7 @@ export class AcpBridge {
         availableCommands: [],
         usage: null,
         plan: [],
+        planToolCallIds: new Set(),
         messages: [],
         toolIndex: new Map(),
         pendingPermissions: [],
@@ -762,6 +963,7 @@ export class AcpBridge {
     const kind = update.sessionUpdate;
     state.updatedAt = new Date().toISOString();
 
+    let planUpdated = false;
     if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
       state.configOptions = update.configOptions;
     } else if (kind === "current_mode_update" && update.currentModeId) {
@@ -781,6 +983,7 @@ export class AcpBridge {
       }
     } else if (kind === "plan") {
       state.plan = Array.isArray(update.entries) ? update.entries : [];
+      planUpdated = true;
     } else if (kind === "user_message_chunk") {
       const rawText = extractText(update.content);
       const text = state.replaying ? rawText : stripRewindContextWrapper(rawText);
@@ -804,7 +1007,20 @@ export class AcpBridge {
       const image = normalizeImage(update.content);
       if (text || image) this._appendTextOrImage(state, "assistant", text, image);
     } else if (kind === "tool_call" || kind === "tool_call_update") {
-      this._upsertToolCall(state, update);
+      const toolCallId = update.toolCallId || "";
+      if (isPlanToolUpdate(update) || (toolCallId && state.planToolCallIds.has(toolCallId))) {
+        if (toolCallId) state.planToolCallIds.add(toolCallId);
+        const entries = extractPlanEntriesFromToolCall(update);
+        if (entries !== null) {
+          state.plan = entries;
+          planUpdated = true;
+        }
+        if (update.status === "failed" || update.status === "error") {
+          this._upsertToolCall(state, update);
+        }
+      } else {
+        this._upsertToolCall(state, update);
+      }
     }
 
     if (!state.replaying) {
@@ -812,7 +1028,7 @@ export class AcpBridge {
         type: "session_update",
         sessionId,
         update,
-        snapshotDelta: this._buildDelta(state, update),
+        snapshotDelta: this._buildDelta(state, update, { planUpdated }),
       });
     }
   }
@@ -844,12 +1060,8 @@ export class AcpBridge {
     finalizeStreamingItems(state.messages);
     const toolCallId = update.toolCallId || crypto.randomUUID();
     let item = state.toolIndex.get(toolCallId);
-    const outputText =
-      typeof update.rawOutput === "string"
-        ? update.rawOutput
-        : update.rawOutput !== undefined
-          ? JSON.stringify(update.rawOutput, null, 2)
-          : extractText(update.content);
+    const outputText = extractToolOutput(update);
+    const exitCode = extractToolExitCode(update, outputText);
 
     if (!item) {
       item = {
@@ -862,6 +1074,7 @@ export class AcpBridge {
         status: update.status || "in_progress",
         args: update.args ?? update.rawInput ?? null,
         output: outputText || "",
+        exitCode,
         locations: Array.isArray(update.locations) ? update.locations : [],
         timestamp: new Date().toISOString(),
       };
@@ -875,15 +1088,20 @@ export class AcpBridge {
       if (update.args !== undefined) item.args = update.args;
       else if (update.rawInput !== undefined) item.args = update.rawInput;
       if (outputText) item.output = outputText;
+      if (exitCode !== null) item.exitCode = exitCode;
       if (Array.isArray(update.locations)) item.locations = update.locations;
     }
     return item;
   }
 
-  _buildDelta(state, update) {
+  _buildDelta(state, update, { planUpdated = false } = {}) {
     const kind = update.sessionUpdate;
     if (kind === "tool_call" || kind === "tool_call_update") {
-      return { item: state.toolIndex.get(update.toolCallId) || null };
+      const item = state.toolIndex.get(update.toolCallId) || null;
+      if (planUpdated) {
+        return item ? { plan: state.plan, item } : { plan: state.plan };
+      }
+      return item ? { item } : {};
     }
     if (
       kind === "agent_message_chunk" ||
@@ -982,6 +1200,8 @@ export class AcpBridge {
     state.replaying = false;
     state.messages = [];
     state.toolIndex = new Map();
+    state.plan = [];
+    state.planToolCallIds = new Set();
     if (Array.isArray(res.configOptions)) state.configOptions = res.configOptions;
     this.emit({ type: "sessions_changed" });
     return this.snapshot(state);
@@ -1008,6 +1228,7 @@ export class AcpBridge {
     state.messages = [];
     state.toolIndex = new Map();
     state.plan = [];
+    state.planToolCallIds = new Set();
     state.replaying = true;
 
     try {
