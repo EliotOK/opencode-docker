@@ -778,6 +778,11 @@ process.stdout.write(JSON.stringify({
 }));
 `,
   );
+  const brainRoot = path.join(dir, "antigravity-cli", "brain");
+  const conversationsDir = path.join(dir, "antigravity-cli", "conversations");
+  await mkdir(brainRoot, { recursive: true });
+  await mkdir(conversationsDir, { recursive: true });
+
   await writeFile(
     cleanScriptPath,
     `
@@ -785,6 +790,10 @@ import fs from "node:fs";
 const id = process.argv[2] || "";
 if (id === "fail_clean") {
   process.stderr.write("disk busy");
+  process.exit(1);
+}
+if (id === "ses_existing" || id === "still_on_disk") {
+  process.stderr.write('Error: conversation "' + id + '" not found');
   process.exit(1);
 }
 fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
@@ -795,6 +804,7 @@ fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
     host: "127.0.0.1",
     port: 0,
     cwd: dir,
+    brainRoot,
     password: "pw",
     acpCommand: ["bun", mockPath],
     quotaCommand: ["bun", quotaScriptPath],
@@ -857,9 +867,17 @@ fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
       ["Run tests", "pending"],
     ]);
 
-    // 3) Delete session rejects bad IDs, surfaces clean failures, and broadcasts session_deleted on success
+    // 3) Delete session rejects bad IDs, surfaces clean failures, filters ACP's stale
+    // session/list cache, cleans orphan brain dirs, and handles ghost not-found sessions
     expect((await fetch(url("/api/sessions/bad..id"), { method: "DELETE", headers: auth })).status).toBe(400);
     expect((await fetch(url("/api/sessions/fail_clean"), { method: "DELETE", headers: auth })).status).toBe(500);
+
+    await writeFile(path.join(conversationsDir, "still_on_disk.db"), "sqlite");
+    expect((await fetch(url("/api/sessions/still_on_disk"), { method: "DELETE", headers: auth })).status).toBe(500);
+
+    const orphanBrainDir = path.join(brainRoot, sid);
+    await mkdir(orphanBrainDir, { recursive: true });
+    await writeFile(path.join(orphanBrainDir, "note.txt"), "temp");
 
     const deletedEvent = new Promise((res) => {
       ws.addEventListener("message", (ev) => {
@@ -872,6 +890,18 @@ fs.appendFileSync(${JSON.stringify(cleanedLogPath)}, id + "\\n");
     expect((await delRes.json()).ok).toBe(true);
     await deletedEvent;
     expect(await Bun.file(cleanedLogPath).text()).toContain(`${sid}\n`);
+
+    // Even though mock ACP still keeps sid in its in-memory session/list, bridge filters it out
+    const listAfterDelete = await (await fetch(url("/api/sessions"), { headers: auth })).json();
+    expect(listAfterDelete.sessions.some((s) => s.sessionId === sid)).toBe(false);
+    expect((await fetch(url(`/api/sessions/${sid}`), { headers: auth })).status).toBe(404);
+    expect(await Bun.file(path.join(orphanBrainDir, "note.txt")).exists()).toBe(false);
+
+    // Already-removed-from-disk ghost session (clean reports "not found", no .db on disk) still deletes cleanly
+    const ghostDel = await fetch(url("/api/sessions/ses_existing"), { method: "DELETE", headers: auth });
+    expect(ghostDel.status).toBe(200);
+    const listAfterGhost = await (await fetch(url("/api/sessions"), { headers: auth })).json();
+    expect(listAfterGhost.sessions.some((s) => s.sessionId === "ses_existing")).toBe(false);
 
     ws.close();
   } finally {

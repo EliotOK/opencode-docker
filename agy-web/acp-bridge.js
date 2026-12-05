@@ -470,6 +470,7 @@ export class AcpBridge {
 
     this.pending = new Map();
     this.sessions = new Map();
+    this.deletedSessions = new Set();
     this.pendingPermissions = new Map();
     this.listeners = new Set();
     this.stderrTail = [];
@@ -925,6 +926,14 @@ export class AcpBridge {
     };
   }
 
+  _assertNotDeleted(sessionId) {
+    if (this.deletedSessions.has(sessionId)) {
+      const err = new Error("该会话已被删除。");
+      err.status = 404;
+      throw err;
+    }
+  }
+
   async listSessions() {
     await this.ensureStarted();
     const res = await this.rpc("session/list", { cwd: this.cwd });
@@ -932,6 +941,7 @@ export class AcpBridge {
     const byId = new Map();
 
     for (const s of raw) {
+      if (this.deletedSessions.has(s.sessionId)) continue;
       const cached = this.sessions.get(s.sessionId);
       byId.set(s.sessionId, {
         sessionId: s.sessionId,
@@ -944,6 +954,7 @@ export class AcpBridge {
     }
 
     for (const [id, cached] of this.sessions.entries()) {
+      if (this.deletedSessions.has(id)) continue;
       if (!byId.has(id) && cached.loaded) {
         byId.set(id, {
           sessionId: id,
@@ -977,6 +988,7 @@ export class AcpBridge {
   }
 
   async loadSession(sessionId, { forceReload = false } = {}) {
+    this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const existing = this.sessions.get(sessionId);
     if (existing?.loaded && (!forceReload || existing.running)) {
@@ -1013,6 +1025,7 @@ export class AcpBridge {
   }
 
   async forkSession(sessionId) {
+    this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const res = await this.rpc("session/fork", { sessionId, cwd: this.cwd, mcpServers: [] });
     const newId = res?.sessionId;
@@ -1059,17 +1072,28 @@ export class AcpBridge {
     if (exitCode !== 0) {
       const detail = (stderr || stdout || "").trim();
       const notFoundOnDisk = /not found/i.test(detail);
-      if (!notFoundOnDisk) {
+      const dbPath = this.brainRoot
+        ? path.join(path.dirname(this.brainRoot), "conversations", `${sessionId}.db`)
+        : "";
+      const stillOnDisk = Boolean(dbPath && fs.existsSync(dbPath));
+      if (!notFoundOnDisk || stillOnDisk) {
         const err = new Error(`删除会话失败${detail ? `：${detail}` : ""}`);
         err.status = 500;
         throw err;
       }
-      // Empty brand-new sessions may not be flushed to disk yet; verify it is gone from ACP list.
-      const remaining = await this.listSessions();
-      if (remaining.some((s) => s.sessionId === sessionId)) {
-        const err = new Error(`删除会话失败：${detail || "会话仍在列表中"}`);
-        err.status = 500;
-        throw err;
+    }
+
+    // `agy acp` retains recently active conversations in its in-memory
+    // `session/list` cache even after `session/close` and `agy conversations
+    // clean` remove the persisted DB. Track tombstoned IDs in this bridge
+    // process so the deleted session disappears immediately and cannot be
+    // reloaded as a ghost before ACP restarts.
+    this.deletedSessions.add(sessionId);
+    if (this.brainRoot) {
+      try {
+        fs.rmSync(path.join(this.brainRoot, sessionId), { recursive: true, force: true });
+      } catch {
+        // Ignore best-effort cleanup errors for auxiliary brain files.
       }
     }
 
@@ -1124,6 +1148,7 @@ export class AcpBridge {
   }
 
   async rewindSession(sessionId, messageId) {
+    this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const source = this._getOrCreateSession(sessionId);
     if (!source.loaded) await this.loadSession(sessionId);
@@ -1219,6 +1244,7 @@ export class AcpBridge {
   }
 
   async setConfig(sessionId, configId, value) {
+    this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const state = this._getOrCreateSession(sessionId);
     if (!state.loaded) await this.loadSession(sessionId);
@@ -1236,6 +1262,7 @@ export class AcpBridge {
   }
 
   async startPrompt(sessionId, { text = "", images = [] } = {}) {
+    this._assertNotDeleted(sessionId);
     await this.ensureStarted();
     const state = this._getOrCreateSession(sessionId);
     if (!state.loaded) await this.loadSession(sessionId);
