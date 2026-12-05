@@ -50,6 +50,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
@@ -64,10 +65,13 @@ html, body {
 
 .app-shell {
   display: flex;
-  height: 100dvh;
+  height: var(--app-height, 100dvh);
   width: 100%;
   overflow: hidden;
-  position: relative;
+  position: fixed;
+  top: var(--app-offset-top, 0px);
+  left: 0;
+  right: 0;
 }
 
 .sidebar {
@@ -361,9 +365,10 @@ html, body {
 .main-pane {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
   position: relative;
 }
 
@@ -722,6 +727,10 @@ html, body {
   color: var(--text-muted);
 }
 
+:root.keyboard-open .empty-state {
+  margin-top: 24px;
+}
+
 .empty-state h2 {
   margin: 0 0 6px;
   font-size: 18px;
@@ -854,13 +863,20 @@ html, body {
 }
 
 .thought-body {
-  padding: 0 12px 10px;
+  padding: 10px 12px;
   border-top: 1px solid var(--border);
   color: var(--text-muted);
   font-size: 13px;
+  line-height: 1.55;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
   max-height: 360px;
   overflow-y: auto;
+}
+
+.thought-body:empty {
+  display: none;
 }
 
 .pulse-dot {
@@ -1449,6 +1465,10 @@ html, body {
   position: relative;
 }
 
+:root.keyboard-open .composer-wrap {
+  padding-bottom: 10px;
+}
+
 .composer-box {
   width: 100%;
   max-width: 820px;
@@ -1674,15 +1694,18 @@ html, body {
 }
 
 /* Bottom sheet / modal for model & mode picker */
-.sheet-backdrop, .drawer-backdrop {
+.sheet-backdrop {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.5);
-  z-index: 25;
+  z-index: 40;
 }
 
-.sheet-backdrop {
-  z-index: 40;
+.drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 25;
 }
 
 .config-sheet {
@@ -1691,7 +1714,7 @@ html, body {
   bottom: 0;
   transform: translateX(-50%);
   width: min(520px, 100%);
-  max-height: 82dvh;
+  max-height: min(82dvh, calc(var(--app-height, 100dvh) - 32px));
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 18px 18px 0 0;
@@ -1969,7 +1992,7 @@ html, body {
 
 .toast-container {
   position: fixed;
-  top: 14px;
+  top: calc(var(--app-offset-top, 0px) + 14px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
@@ -1999,7 +2022,7 @@ html, body {
   }
 
   .sidebar {
-    position: fixed;
+    position: absolute;
     top: 0;
     bottom: 0;
     left: 0;

@@ -1671,7 +1671,7 @@ function updateItemElement(wrap, item) {
     summary.innerHTML =
       (item.streaming ? '<span class="pulse-dot"></span><span>思考中…</span>' : "<span>💭 思考过程</span>") +
       `<span class="card-summary-spacer"></span>${tsHtml}<span class="card-caret">▾</span>`;
-    details.querySelector(".thought-body").textContent = item.text || "";
+    details.querySelector(".thought-body").textContent = String(item.text || "").trim();
     return;
   }
 
@@ -2007,10 +2007,105 @@ async function rewindToMessage(messageId) {
   }
 }
 
+const isTouchDevice = () => window.matchMedia?.("(pointer: coarse)")?.matches;
+
+// Mobile virtual-keyboard & dynamic-toolbar viewport synchronization.
+let viewportSyncTimers = [];
+let lastViewportHeight = 0;
+let lastViewportOffsetTop = -1;
+let baselineViewportHeight = 0;
+let lastOrientationKey = "";
+
+function getOrientationKey() {
+  return window.innerWidth > window.innerHeight ? "landscape" : "portrait";
+}
+
+function syncVisualViewport({ keepBottom = true } = {}) {
+  const vv = window.visualViewport;
+  if (vv && typeof vv.scale === "number" && Math.abs(vv.scale - 1) > 0.05) {
+    return;
+  }
+
+  const height = Math.floor(vv ? vv.height : window.innerHeight);
+  const offsetTop = Math.max(0, Math.round(vv ? vv.offsetTop : 0));
+  if (!height || height < 120) return;
+
+  const orientKey = getOrientationKey();
+  if (orientKey !== lastOrientationKey) {
+    lastOrientationKey = orientKey;
+    baselineViewportHeight = height;
+  } else if (height > baselineViewportHeight) {
+    baselineViewportHeight = height;
+  }
+
+  const wasNearBottom = keepBottom && (state.autoScroll || isNearBottom());
+  const heightChanged = height !== lastViewportHeight;
+  const offsetChanged = offsetTop !== lastViewportOffsetTop;
+  const root = document.documentElement;
+
+  if (heightChanged) {
+    root.style.setProperty("--app-height", `${height}px`);
+    lastViewportHeight = height;
+  }
+  if (offsetChanged) {
+    root.style.setProperty("--app-offset-top", `${offsetTop}px`);
+    lastViewportOffsetTop = offsetTop;
+  }
+
+  const keyboardOpen =
+    isTouchDevice() &&
+    document.activeElement === el.promptInput &&
+    baselineViewportHeight - height > 120;
+  root.classList.toggle("keyboard-open", Boolean(keyboardOpen));
+
+  if (window.scrollY !== 0 || document.documentElement.scrollTop !== 0) {
+    window.scrollTo(0, 0);
+  }
+
+  if (heightChanged) {
+    autoResizeInput();
+    if (wasNearBottom) {
+      state.autoScroll = true;
+      el.viewport.scrollTop = el.viewport.scrollHeight;
+      el.scrollBottomBtn.hidden = true;
+      scrollToBottom(true);
+    }
+  }
+}
+
+function scheduleViewportSync() {
+  for (const id of viewportSyncTimers) clearTimeout(id);
+  viewportSyncTimers = [];
+  syncVisualViewport();
+  for (const delay of [80, 220, 420]) {
+    viewportSyncTimers.push(setTimeout(() => syncVisualViewport(), delay));
+  }
+}
+
+function initViewportSync() {
+  syncVisualViewport({ keepBottom: false });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => syncVisualViewport());
+    window.visualViewport.addEventListener("scroll", () => syncVisualViewport());
+  }
+  window.addEventListener("resize", () => syncVisualViewport());
+  window.addEventListener("orientationchange", scheduleViewportSync);
+  el.promptInput.addEventListener("focus", scheduleViewportSync);
+  el.promptInput.addEventListener("blur", scheduleViewportSync);
+}
+
 // Composer & attachments
 function autoResizeInput() {
+  const prevHeight = el.promptInput.offsetHeight;
   el.promptInput.style.height = "auto";
-  el.promptInput.style.height = `${Math.min(el.promptInput.scrollHeight, 150)}px`;
+  const maxHeight =
+    document.documentElement.classList.contains("keyboard-open") && lastViewportHeight
+      ? Math.min(150, Math.max(96, Math.round(lastViewportHeight * 0.34)))
+      : 150;
+  el.promptInput.style.height = `${Math.min(el.promptInput.scrollHeight, maxHeight)}px`;
+  if (el.promptInput.offsetHeight !== prevHeight && state.autoScroll) {
+    scrollToBottom(false);
+  }
 }
 
 function formatBytesKb(base64Len) {
@@ -2561,11 +2656,11 @@ el.promptInput.addEventListener("paste", (ev) => {
 });
 
 el.promptInput.addEventListener("input", () => {
+  syncVisualViewport({ keepBottom: false });
   autoResizeInput();
   updateSlashMenu();
 });
 
-const isTouchDevice = () => window.matchMedia?.("(pointer: coarse)")?.matches;
 el.promptInput.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !isTouchDevice()) {
     ev.preventDefault();
@@ -2581,6 +2676,7 @@ el.stopBtn.addEventListener("click", cancelCurrentPrompt);
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    scheduleViewportSync();
     // Only reconnect when the socket actually dropped (e.g. phone screen sleep);
     // avoid re-fetching and wiping DOM when returning from the photo picker.
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
@@ -2592,6 +2688,7 @@ document.addEventListener("visibilitychange", () => {
 // Boot
 async function boot() {
   initTheme();
+  initViewportSync();
   connectWs();
   fetchQuota({ force: false, silent: true });
   try {
