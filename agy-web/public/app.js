@@ -9,6 +9,19 @@ const state = {
   quotaError: "",
   planOpen: false,
   planDismissedSig: "",
+  activity: null,
+  activityOpen: false,
+  activityDismissedSig: "",
+  activityDetail: {
+    open: false,
+    kind: null,
+    id: "",
+    loading: false,
+    data: null,
+    error: "",
+    timer: null,
+    requestSeq: 0,
+  },
   ws: null,
   wsConnected: false,
   reconnectAttempt: 0,
@@ -66,6 +79,7 @@ const el = {
   quotaBtn: document.getElementById("quota-btn"),
   quotaPillText: document.getElementById("quota-pill-text"),
   planDock: document.getElementById("plan-dock"),
+  activityDock: document.getElementById("activity-dock"),
   viewport: document.getElementById("messages-viewport"),
   messages: document.getElementById("messages"),
   scrollBottomBtn: document.getElementById("scroll-bottom-btn"),
@@ -87,6 +101,13 @@ const el = {
   quotaSheetBody: document.getElementById("quota-sheet-body"),
   closeQuotaBtn: document.getElementById("close-quota-btn"),
   refreshQuotaBtn: document.getElementById("refresh-quota-btn"),
+  activitySheet: document.getElementById("activity-sheet"),
+  activitySheetBackdrop: document.getElementById("activity-sheet-backdrop"),
+  activitySheetTitle: document.getElementById("activity-sheet-title"),
+  activitySheetSubtitle: document.getElementById("activity-sheet-subtitle"),
+  activitySheetBody: document.getElementById("activity-sheet-body"),
+  closeActivityBtn: document.getElementById("close-activity-btn"),
+  refreshActivityBtn: document.getElementById("refresh-activity-btn"),
   fileModalBackdrop: document.getElementById("file-modal-backdrop"),
   fileModal: document.getElementById("file-modal"),
   fileBackBtn: document.getElementById("file-back-btn"),
@@ -1148,6 +1169,614 @@ function renderPlan() {
   el.planDock.hidden = false;
 }
 
+// Background tasks & subagents activity dock + detail modal
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDurationShort(startedAt, completedAt = null) {
+  const startMs = startedAt ? Date.parse(startedAt) : NaN;
+  if (!Number.isFinite(startMs)) return "";
+  const endMs = completedAt ? Date.parse(completedAt) : Date.now();
+  const sec = Math.max(0, Math.round((endMs - startMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m}m${s}s` : `${m}m`;
+}
+
+function activityStatusLabel(status) {
+  if (status === "running") return "运行中";
+  if (status === "completed") return "已完成";
+  if (status === "failed") return "失败";
+  if (status === "stopped") return "已停止";
+  return status || "未知";
+}
+
+function activityStatusIconHtml(status) {
+  if (status === "running") return '<span class="pulse-dot" title="运行中"></span>';
+  if (status === "completed") return '<span class="activity-status-icon completed" title="已完成">✓</span>';
+  if (status === "failed") return '<span class="activity-status-icon failed" title="失败">✕</span>';
+  return '<span class="activity-status-icon stopped" title="已停止">■</span>';
+}
+
+function findMatchingSubagentForTool(item) {
+  const subs = Array.isArray(state.activity?.subagents) ? state.activity.subagents : [];
+  if (!subs.length) return null;
+  const args = item?.args && typeof item.args === "object" ? item.args : {};
+  const out = typeof item?.output === "string" ? item.output : "";
+  const idMatch = out.match(/"conversationId"\s*:\s*"([\w-]+)"/);
+  if (idMatch) {
+    const byId = subs.find((s) => s.conversationId === idMatch[1]);
+    if (byId) return byId;
+  }
+  const recipient = typeof args.Recipient === "string" ? args.Recipient.trim() : "";
+  if (recipient) {
+    const byRecipient = subs.find((s) => s.conversationId === recipient);
+    if (byRecipient) return byRecipient;
+  }
+  const role = String(args.Role || "").trim();
+  const typeName = String(args.TypeName || "").trim();
+  const prompt = String(args.Prompt || "").trim();
+  if (role || typeName) {
+    const exact = subs.find(
+      (s) =>
+        (!role || s.role === role) &&
+        (!typeName || s.typeName === typeName) &&
+        (!prompt || !s.promptPreview || prompt.startsWith(s.promptPreview.replace(/…$/, "").slice(0, 32))),
+    );
+    if (exact) return exact;
+    const byRole = subs.find((s) => (!role || s.role === role) && (!typeName || s.typeName === typeName));
+    if (byRole) return byRole;
+  }
+  return null;
+}
+
+function findMatchingTaskForTool(item) {
+  const tasks = Array.isArray(state.activity?.tasks) ? state.activity.tasks : [];
+  if (!tasks.length) return null;
+  const out = typeof item?.output === "string" ? item.output : "";
+  const idMatch = out.match(/task id:\s*(?:[^\s/]+\/)?([\w-]+)/i);
+  if (idMatch) {
+    const byId = tasks.find((t) => t.id === idMatch[1]);
+    if (byId) return byId;
+  }
+  const status = String(item?.status || "").toLowerCase();
+  const looksBackground =
+    /running as a background task/i.test(out) ||
+    !out.trim() ||
+    status === "in_progress" ||
+    status === "running";
+  if (!looksBackground) return null;
+
+  const args = item?.args && typeof item.args === "object" ? item.args : {};
+  const summary = String(args.toolSummary || "").trim();
+  const cmd = String(args.CommandLine ?? args.command ?? args.cmd ?? "").trim();
+  if (summary) {
+    const bySummary = tasks.find((t) => t.title === summary);
+    if (bySummary) return bySummary;
+  }
+  if (cmd) {
+    const byCmd = tasks.find((t) => t.command && (t.command === cmd || t.command.startsWith(cmd.slice(0, 60))));
+    if (byCmd) return byCmd;
+  }
+  return null;
+}
+
+function linkedActivitySignatureForTool(item) {
+  const name = String(item?.name || "").toLowerCase();
+  if (name === "invoke_subagent" || name === "send_message") {
+    const sub = findMatchingSubagentForTool(item);
+    return sub ? `sub:${sub.conversationId}:${sub.status}:${sub.stepCount}:${sub.currentActivity}` : "";
+  }
+  if (name === "run_command" || item?.kind === "execute") {
+    const task = findMatchingTaskForTool(item);
+    return task ? `task:${task.id}:${task.status}:${task.exitCode}:${task.preview}` : "";
+  }
+  return "";
+}
+
+function refreshLinkedToolCards() {
+  const msgs = state.snapshot?.messages;
+  if (!Array.isArray(msgs) || !msgs.length) return;
+  for (const item of msgs) {
+    if (item.type !== "tool") continue;
+    const name = String(item.name || "").toLowerCase();
+    if (
+      name === "invoke_subagent" ||
+      name === "send_message" ||
+      name === "run_command" ||
+      item.kind === "execute"
+    ) {
+      const node = el.messages.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`);
+      if (!node) continue;
+      const nextSig = linkedActivitySignatureForTool(item);
+      const prevSig = node.dataset.activitySig || "";
+      if (nextSig === prevSig) continue;
+      node.dataset.activitySig = nextSig;
+      updateItemElement(node, item);
+    }
+  }
+}
+
+function renderActivityDock() {
+  const act = state.activity;
+  const tasks = Array.isArray(act?.tasks) ? act.tasks : [];
+  const subagents = Array.isArray(act?.subagents) ? act.subagents : [];
+  const totalCount = tasks.length + subagents.length;
+
+  if (!totalCount) {
+    el.activityDock.hidden = true;
+    el.activityDock.innerHTML = "";
+    return;
+  }
+
+  const activeSubs = subagents.filter((s) => s.status === "running");
+  const activeTasks = tasks.filter((t) => t.status === "running");
+  const activeCount = activeSubs.length + activeTasks.length;
+  const allDone = activeCount === 0;
+  const sig = JSON.stringify([
+    subagents.map((s) => `${s.conversationId}:${s.status}:${s.stepCount}:${s.messageCount}`),
+    tasks.map((t) => `${t.id}:${t.status}:${t.exitCode}`),
+  ]);
+
+  if (allDone && state.activityDismissedSig === sig) {
+    el.activityDock.hidden = true;
+    return;
+  }
+  if (!allDone && state.activityDismissedSig) {
+    state.activityDismissedSig = "";
+  }
+
+  let details = el.activityDock.querySelector("details.activity-card");
+  if (!details) {
+    el.activityDock.innerHTML = "";
+    details = document.createElement("details");
+    details.className = "activity-card";
+    details.open = state.activityOpen;
+    details.addEventListener("toggle", () => {
+      state.activityOpen = details.open;
+    });
+    const summary = document.createElement("summary");
+    const list = document.createElement("div");
+    list.className = "activity-list";
+    details.appendChild(summary);
+    details.appendChild(list);
+    el.activityDock.appendChild(details);
+  }
+  details.classList.toggle("has-active", !allDone);
+
+  let heading = "";
+  if (!allDone) {
+    const parts = [];
+    if (activeSubs.length) parts.push(`${activeSubs.length} 个子代理`);
+    if (activeTasks.length) parts.push(`${activeTasks.length} 个后台任务`);
+    if (activeCount === 1) {
+      const only = activeSubs[0] || activeTasks[0];
+      const detailText = activeSubs[0]
+        ? `${only.role}：${only.currentActivity || "运行中…"}`
+        : `${only.title}${only.preview ? ` · ${only.preview}` : ""}`;
+      heading = `${parts.join(" · ")}运行中 — ${detailText}`;
+    } else {
+      heading = `${parts.join(" · ")}运行中`;
+    }
+  } else {
+    const parts = [];
+    if (subagents.length) parts.push(`${subagents.length} 个子代理`);
+    if (tasks.length) parts.push(`${tasks.length} 个后台任务`);
+    const anyFailed =
+      tasks.some((t) => t.status === "failed") || subagents.some((s) => s.status === "failed");
+    heading = `${parts.join(" · ")}${anyFailed ? "已结束（含失败项）" : "已完成"}`;
+  }
+
+  const anyFailed =
+    tasks.some((t) => t.status === "failed") || subagents.some((s) => s.status === "failed");
+  const iconHtml = !allDone
+    ? '<span class="pulse-dot"></span>'
+    : anyFailed
+      ? '<span class="activity-status-icon failed">✕</span>'
+      : '<span class="activity-status-icon completed">✓</span>';
+
+  const counterText = !allDone ? `${activeCount} / ${totalCount}` : `共 ${totalCount} 项`;
+  const dismissHtml = allDone
+    ? '<button class="plan-dismiss-btn" type="button" title="收起后台活动栏" aria-label="收起后台活动栏">×</button>'
+    : "";
+
+  const summary = details.querySelector("summary");
+  summary.innerHTML =
+    `${iconHtml}` +
+    `<span class="plan-summary-title" title="${escapeHtml(heading)}">${escapeHtml(heading)}</span>` +
+    `<span class="plan-counter">${escapeHtml(counterText)}</span>` +
+    `${dismissHtml}` +
+    `<span class="plan-caret">▾</span>`;
+
+  const dismissBtn = summary.querySelector(".plan-dismiss-btn");
+  if (dismissBtn) {
+    dismissBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.activityDismissedSig = sig;
+      el.activityDock.hidden = true;
+    });
+  }
+
+  const list = details.querySelector(".activity-list");
+  list.innerHTML = "";
+
+  for (const sub of subagents) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "activity-row";
+    const dur = formatDurationShort(sub.startedAt, sub.completedAt);
+    const metaPills = [];
+    if (sub.typeName && sub.typeName !== "subagent") {
+      metaPills.push(`<span class="tool-meta-pill">${escapeHtml(sub.typeName)}</span>`);
+    }
+    if (sub.stepCount > 0) {
+      metaPills.push(`<span class="tool-meta-pill">${sub.stepCount} 步</span>`);
+    }
+    if (dur) {
+      metaPills.push(`<span>${escapeHtml(dur)}</span>`);
+    }
+    btn.innerHTML =
+      `<div class="activity-row-top">` +
+      `${activityStatusIconHtml(sub.status)}` +
+      `<span class="tool-badge agent">子代理</span>` +
+      `<span class="activity-row-title" title="${escapeHtml(sub.role)}">${escapeHtml(sub.role)}</span>` +
+      `<span class="activity-row-meta">${metaPills.join("")}</span>` +
+      `</div>` +
+      `<div class="activity-row-sub">${escapeHtml(sub.currentActivity || activityStatusLabel(sub.status))}</div>`;
+    btn.addEventListener("click", () => openActivityDetail("subagent", sub.conversationId));
+    list.appendChild(btn);
+  }
+
+  for (const task of tasks) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "activity-row";
+    const dur = task.durationText || formatDurationShort(task.startedAt, task.completedAt);
+    const metaPills = [];
+    if (task.isDaemon) {
+      metaPills.push('<span class="tool-meta-pill">常驻</span>');
+    }
+    if (task.exitCode !== null && task.exitCode !== undefined) {
+      metaPills.push(
+        `<span class="tool-meta-pill${task.exitCode !== 0 ? " error" : ""}">exit ${task.exitCode}</span>`,
+      );
+    } else if (task.logBytes > 0) {
+      metaPills.push(`<span class="tool-meta-pill">${escapeHtml(formatBytesShort(task.logBytes))}</span>`);
+    }
+    if (dur) {
+      metaPills.push(`<span>${escapeHtml(dur)}</span>`);
+    }
+    const subLine = task.preview || (task.status === "running" ? "正在后台执行…" : activityStatusLabel(task.status));
+    btn.innerHTML =
+      `<div class="activity-row-top">` +
+      `${activityStatusIconHtml(task.status)}` +
+      `<span class="tool-badge exec">后台</span>` +
+      `<span class="activity-row-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>` +
+      `<span class="activity-row-meta">${metaPills.join("")}</span>` +
+      `</div>` +
+      `<div class="activity-row-sub mono">${escapeHtml(subLine)}</div>`;
+    btn.addEventListener("click", () => openActivityDetail("task", task.id));
+    list.appendChild(btn);
+  }
+
+  el.activityDock.hidden = false;
+}
+
+function stopActivityDetailTimer() {
+  if (state.activityDetail.timer) {
+    clearInterval(state.activityDetail.timer);
+    state.activityDetail.timer = null;
+  }
+}
+
+function closeActivityDetail() {
+  stopActivityDetailTimer();
+  state.activityDetail.open = false;
+  state.activityDetail.kind = null;
+  state.activityDetail.id = "";
+  state.activityDetail.data = null;
+  state.activityDetail.error = "";
+  el.activitySheet.hidden = true;
+  el.activitySheetBackdrop.hidden = true;
+}
+
+async function openActivityDetail(kind, id) {
+  if (!state.currentSessionId || !kind || !id) return;
+  closeConfigSheet();
+  closeQuotaSheet();
+  stopActivityDetailTimer();
+
+  state.activityDetail.open = true;
+  state.activityDetail.kind = kind;
+  state.activityDetail.id = id;
+  state.activityDetail.data = null;
+  state.activityDetail.error = "";
+  el.activitySheetTitle.textContent = kind === "subagent" ? "子代理进度" : "后台任务日志";
+  el.activitySheetSubtitle.textContent = id;
+  el.activitySheet.hidden = false;
+  el.activitySheetBackdrop.hidden = false;
+
+  await refreshActivityDetail({ silent: false });
+}
+
+async function refreshActivityDetail({ silent = true } = {}) {
+  const detail = state.activityDetail;
+  if (!detail.open || !state.currentSessionId || !detail.kind || !detail.id) return;
+  const seq = ++detail.requestSeq;
+  detail.loading = true;
+  if (!silent && !detail.data) {
+    el.activitySheetBody.innerHTML = '<div class="quota-empty">正在读取实时详情…</div>';
+  }
+  try {
+    const sid = encodeURIComponent(state.currentSessionId);
+    const targetId = encodeURIComponent(detail.id);
+    const endpoint =
+      detail.kind === "subagent"
+        ? `/api/sessions/${sid}/subagents/${targetId}`
+        : `/api/sessions/${sid}/tasks/${targetId}`;
+    const data = await api(endpoint);
+    if (seq !== detail.requestSeq || !detail.open) return;
+    detail.data = data;
+    detail.error = "";
+    renderActivityDetailBody();
+
+    const itemStatus = detail.kind === "subagent" ? data.subagent?.status : data.task?.status;
+    if (itemStatus === "running") {
+      if (!detail.timer) {
+        detail.timer = setInterval(() => {
+          refreshActivityDetail({ silent: true }).catch(() => {});
+        }, 2500);
+      }
+    } else {
+      stopActivityDetailTimer();
+    }
+  } catch (err) {
+    if (seq !== detail.requestSeq || !detail.open) return;
+    detail.error = err.message || "读取失败";
+    if (!detail.data) {
+      el.activitySheetBody.innerHTML = `<div class="quota-error">${escapeHtml(detail.error)}</div>`;
+    }
+  } finally {
+    if (seq === detail.requestSeq) detail.loading = false;
+  }
+}
+
+function renderActivityDetailBody() {
+  const detail = state.activityDetail;
+  const data = detail.data;
+  if (!data) return;
+
+  const prevBodyScrollTop = el.activitySheetBody.scrollTop;
+  const prevLogEl = el.activitySheetBody.querySelector(".activity-log-pre");
+  const prevLogScrollTop = prevLogEl ? prevLogEl.scrollTop : 0;
+  const keepLogBottom =
+    !prevLogEl || prevLogEl.scrollHeight - prevLogEl.scrollTop - prevLogEl.clientHeight < 60;
+
+  el.activitySheetBody.innerHTML = "";
+
+  if (detail.kind === "task") {
+    const task = data.task || {};
+    el.activitySheetTitle.textContent = task.title || task.id || "后台任务";
+    el.activitySheetSubtitle.textContent = task.fullId || task.id || "";
+
+    const metaBar = document.createElement("div");
+    metaBar.className = "activity-meta-bar";
+    const statusPill = document.createElement("span");
+    statusPill.className = `activity-status-pill ${task.status || "running"}`;
+    statusPill.innerHTML = `${activityStatusIconHtml(task.status)}<span>${escapeHtml(activityStatusLabel(task.status))}</span>`;
+    metaBar.appendChild(statusPill);
+
+    if (task.exitCode !== null && task.exitCode !== undefined) {
+      const code = document.createElement("span");
+      code.className = `tool-meta-pill${task.exitCode !== 0 ? " error" : ""}`;
+      code.textContent = `exit ${task.exitCode}`;
+      metaBar.appendChild(code);
+    }
+    const dur = task.durationText || formatDurationShort(task.startedAt, task.completedAt);
+    if (dur) {
+      const d = document.createElement("span");
+      d.className = "tool-meta-pill";
+      d.textContent = `耗时 ${dur}`;
+      metaBar.appendChild(d);
+    }
+    if (data.logBytes > 0) {
+      const sz = document.createElement("span");
+      sz.className = "tool-meta-pill";
+      sz.textContent = `${formatBytesShort(data.logBytes)}${data.truncated ? "（仅尾部 64KB）" : ""}`;
+      metaBar.appendChild(sz);
+    }
+    el.activitySheetBody.appendChild(metaBar);
+
+    if (task.command) {
+      const sec = document.createElement("div");
+      sec.className = "activity-section";
+      const head = document.createElement("div");
+      head.className = "activity-section-head";
+      head.innerHTML = "<span>命令</span>";
+      head.appendChild(makeCopyBtn(task.command));
+      const pre = document.createElement("pre");
+      pre.className = "tool-pre tool-cmd-pre";
+      pre.textContent = `$ ${task.command}`;
+      sec.appendChild(head);
+      sec.appendChild(pre);
+      el.activitySheetBody.appendChild(sec);
+    }
+
+    const logText = data.log || data.finalResult || "";
+    const logSec = document.createElement("div");
+    logSec.className = "activity-section";
+    const logHead = document.createElement("div");
+    logHead.className = "activity-section-head";
+    logHead.innerHTML = `<span>${data.log ? "实时日志" : "结果输出"}</span>`;
+    if (logText) logHead.appendChild(makeCopyBtn(logText));
+    logSec.appendChild(logHead);
+
+    const logPre = document.createElement("pre");
+    logPre.className = "activity-log-pre";
+    logPre.textContent = logText || "暂无日志输出…";
+    logSec.appendChild(logPre);
+    el.activitySheetBody.appendChild(logSec);
+
+    if (keepLogBottom) {
+      requestAnimationFrame(() => {
+        logPre.scrollTop = logPre.scrollHeight;
+      });
+    } else if (prevLogEl) {
+      logPre.scrollTop = prevLogScrollTop;
+    }
+    if (prevBodyScrollTop > 0) {
+      el.activitySheetBody.scrollTop = prevBodyScrollTop;
+    }
+    return;
+  }
+
+  // Subagent detail view
+  const sub = data.subagent || {};
+  el.activitySheetTitle.textContent = sub.role || "子代理";
+  el.activitySheetSubtitle.textContent = [sub.typeName, sub.model, sub.conversationId?.slice(0, 8)]
+    .filter(Boolean)
+    .join(" · ");
+
+  const metaBar = document.createElement("div");
+  metaBar.className = "activity-meta-bar";
+  const statusPill = document.createElement("span");
+  statusPill.className = `activity-status-pill ${sub.status || "running"}`;
+  statusPill.innerHTML = `${activityStatusIconHtml(sub.status)}<span>${escapeHtml(activityStatusLabel(sub.status))}</span>`;
+  metaBar.appendChild(statusPill);
+
+  if (sub.stepCount > 0) {
+    const s = document.createElement("span");
+    s.className = "tool-meta-pill";
+    s.textContent = `${sub.stepCount} 步`;
+    metaBar.appendChild(s);
+  }
+  const dur = formatDurationShort(sub.startedAt, sub.completedAt);
+  if (dur) {
+    const d = document.createElement("span");
+    d.className = "tool-meta-pill";
+    d.textContent = `耗时 ${dur}`;
+    metaBar.appendChild(d);
+  }
+  if (sub.conversationId) {
+    const copyIdBtn = makeCopyBtn(sub.conversationId);
+    copyIdBtn.textContent = "复制 ID";
+    metaBar.appendChild(copyIdBtn);
+  }
+  el.activitySheetBody.appendChild(metaBar);
+
+  if (sub.promptPreview) {
+    const sec = document.createElement("div");
+    sec.className = "activity-section";
+    const head = document.createElement("div");
+    head.className = "activity-section-head";
+    head.innerHTML = "<span>派发任务</span>";
+    const box = document.createElement("div");
+    box.className = "activity-event";
+    box.textContent = sub.promptPreview;
+    sec.appendChild(head);
+    sec.appendChild(box);
+    el.activitySheetBody.appendChild(sec);
+  }
+
+  const replies = Array.isArray(data.replies) ? data.replies : [];
+  if (replies.length) {
+    const sec = document.createElement("div");
+    sec.className = "activity-section";
+    const head = document.createElement("div");
+    head.className = "activity-section-head";
+    head.innerHTML = `<span>已发回主会话的结果（${replies.length}）</span>`;
+    sec.appendChild(head);
+    for (const r of replies) {
+      const card = document.createElement("div");
+      card.className = "activity-reply-card";
+      if (r.timestamp) {
+        const meta = document.createElement("div");
+        meta.className = "activity-reply-meta";
+        meta.textContent = formatMessageTime(r.timestamp) || r.timestamp;
+        card.appendChild(meta);
+      }
+      const txt = document.createElement("div");
+      txt.textContent = r.content || "";
+      card.appendChild(txt);
+      sec.appendChild(card);
+    }
+    el.activitySheetBody.appendChild(sec);
+  }
+
+  const events = Array.isArray(data.events) ? data.events : [];
+  const timelineSec = document.createElement("div");
+  timelineSec.className = "activity-section";
+  const tlHead = document.createElement("div");
+  tlHead.className = "activity-section-head";
+  tlHead.innerHTML = `<span>执行轨迹（${events.length}${data.totalEvents > events.length ? ` / 共 ${data.totalEvents}` : ""}）</span>`;
+  timelineSec.appendChild(tlHead);
+
+  if (!events.length) {
+    const empty = document.createElement("div");
+    empty.className = "quota-empty";
+    empty.textContent = sub.status === "running" ? "子代理刚启动，正在加载上下文…" : "暂无轨迹记录";
+    timelineSec.appendChild(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "activity-timeline";
+    for (const ev of events) {
+      const card = document.createElement("div");
+      card.className = "activity-event";
+      const timeStr = formatMessageTime(ev.timestamp);
+      if (ev.kind === "tool") {
+        card.innerHTML =
+          `<div class="activity-event-head">` +
+          `${activityStatusIconHtml(ev.status || "completed")}` +
+          `<span class="tool-badge other">${escapeHtml(ev.toolName || "tool")}</span>` +
+          `<span class="activity-event-title">${escapeHtml(ev.title || ev.toolName || "工具调用")}</span>` +
+          `${timeStr ? `<span class="activity-event-time">${escapeHtml(timeStr)}</span>` : ""}` +
+          `</div>`;
+        if (ev.output) {
+          const pre = document.createElement("pre");
+          pre.className = "activity-event-output";
+          pre.textContent = ev.output;
+          card.appendChild(pre);
+        }
+      } else if (ev.kind === "thought") {
+        card.innerHTML =
+          `<div class="activity-event-head">` +
+          `<span class="tool-badge search">思考</span>` +
+          `<span class="activity-event-title">推理摘要</span>` +
+          `${timeStr ? `<span class="activity-event-time">${escapeHtml(timeStr)}</span>` : ""}` +
+          `</div>`;
+        const p = document.createElement("div");
+        p.className = "activity-event-thought";
+        p.textContent = ev.text || "";
+        card.appendChild(p);
+      } else {
+        card.innerHTML =
+          `<div class="activity-event-head">` +
+          `<span class="tool-badge agent">回复</span>` +
+          `<span class="activity-event-title">子代理输出</span>` +
+          `${timeStr ? `<span class="activity-event-time">${escapeHtml(timeStr)}</span>` : ""}` +
+          `</div>`;
+        const p = document.createElement("div");
+        p.className = "activity-event-text";
+        p.textContent = ev.text || "";
+        card.appendChild(p);
+      }
+      list.appendChild(card);
+    }
+    timelineSec.appendChild(list);
+  }
+  el.activitySheetBody.appendChild(timelineSec);
+  if (prevBodyScrollTop > 0) {
+    el.activitySheetBody.scrollTop = prevBodyScrollTop;
+  }
+}
+
 // Session list rendering
 function renderSessionList() {
   el.sessionList.innerHTML = "";
@@ -1585,20 +2214,25 @@ function describeToolCall(item) {
       : "";
     const firstLine = String(cmdText || item.title || "").trim().split("\n")[0].trim();
     const { exitCode } = parseCommandOutput(item.output, item.exitCode);
+    const matchedTask = findMatchingTaskForTool(item);
     let metaHtml = "";
     if (exitCode !== null) {
       const bad = exitCode !== 0;
       metaHtml = `<span class="tool-meta-pill${bad ? " error" : ""}">exit ${exitCode}</span>`;
+    } else if (matchedTask) {
+      const bad = matchedTask.status === "failed";
+      metaHtml = `<span class="tool-meta-pill${bad ? " error" : ""}">${escapeHtml(activityStatusLabel(matchedTask.status))}</span>`;
     }
     return {
       mode: "command",
-      badge: "命令",
+      badge: matchedTask ? "后台命令" : "命令",
       badgeClass: "exec",
       title: summaryText || firstLine || "执行命令",
       titleClass: summaryText ? "" : "mono",
       tooltip: cmdText || item.title || "",
       metaHtml,
       cmdText: String(cmdText || ""),
+      linkedTask: matchedTask,
     };
   }
 
@@ -1662,6 +2296,17 @@ function describeToolCall(item) {
 
   if (name === "invoke_subagent" || name === "send_message" || name === "manage_subagents") {
     const role = args?.Role || args?.TypeName || args?.Action || item.title || name;
+    const linkedSubagent = name === "invoke_subagent" || name === "send_message"
+      ? findMatchingSubagentForTool(item)
+      : null;
+    let metaHtml = "";
+    if (linkedSubagent) {
+      const label =
+        linkedSubagent.status === "running"
+          ? `运行中${linkedSubagent.stepCount ? ` · ${linkedSubagent.stepCount}步` : ""}`
+          : activityStatusLabel(linkedSubagent.status);
+      metaHtml = `<span class="tool-meta-pill${linkedSubagent.status === "failed" ? " error" : ""}">${escapeHtml(label)}</span>`;
+    }
     return {
       mode: "generic",
       badge: "子代理",
@@ -1669,7 +2314,8 @@ function describeToolCall(item) {
       title: String(role),
       titleClass: "",
       tooltip: String(role),
-      metaHtml: "",
+      metaHtml,
+      linkedSubagent,
     };
   }
 
@@ -1904,6 +2550,23 @@ function renderToolBody(body, item, info) {
   }
 
   if (info.mode === "command") {
+    if (info.linkedTask) {
+      const bar = document.createElement("div");
+      bar.className = "tool-activity-bar";
+      const left = document.createElement("div");
+      left.className = "tool-activity-info";
+      left.innerHTML =
+        `${activityStatusIconHtml(info.linkedTask.status)}` +
+        `<span class="tool-activity-text">${escapeHtml(info.linkedTask.id)}${info.linkedTask.preview ? ` · ${escapeHtml(info.linkedTask.preview)}` : ""}</span>`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tool-activity-btn";
+      btn.textContent = "查看实时日志";
+      btn.addEventListener("click", () => openActivityDetail("task", info.linkedTask.id));
+      bar.appendChild(left);
+      bar.appendChild(btn);
+      body.appendChild(bar);
+    }
     if (info.cmdText) {
       const cmdWrap = document.createElement("div");
       cmdWrap.className = "tool-cmd-box";
@@ -1985,6 +2648,24 @@ function renderToolBody(body, item, info) {
   }
 
   // Generic tool view
+  if (info.linkedSubagent) {
+    const sub = info.linkedSubagent;
+    const bar = document.createElement("div");
+    bar.className = "tool-activity-bar";
+    const left = document.createElement("div");
+    left.className = "tool-activity-info";
+    left.innerHTML =
+      `${activityStatusIconHtml(sub.status)}` +
+      `<span class="tool-activity-text">${escapeHtml(sub.conversationId.slice(0, 8))} · ${escapeHtml(sub.currentActivity || activityStatusLabel(sub.status))}</span>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tool-activity-btn";
+    btn.textContent = "查看子代理进度";
+    btn.addEventListener("click", () => openActivityDetail("subagent", sub.conversationId));
+    bar.appendChild(left);
+    bar.appendChild(btn);
+    body.appendChild(bar);
+  }
   if (item.args !== null && item.args !== undefined) {
     const label = document.createElement("div");
     label.className = "tool-section-label";
@@ -2207,6 +2888,7 @@ function updateItemElement(wrap, item) {
 
     const body = details.querySelector(".tool-body");
     renderToolBody(body, item, info);
+    wrap.dataset.activitySig = linkedActivitySignatureForTool(item);
     return;
   }
 
@@ -2360,6 +3042,11 @@ async function refreshSessions() {
 
 async function selectSession(sessionId, { reload = false } = {}) {
   state.currentSessionId = sessionId;
+  state.planDismissedSig = "";
+  state.activityDismissedSig = "";
+  state.activity = null;
+  closeActivityDetail();
+  renderActivityDock();
   localStorage.setItem("agy_web_last_session", sessionId);
   history.replaceState(null, "", `#session=${encodeURIComponent(sessionId)}`);
   renderSessionList();
@@ -2368,13 +3055,16 @@ async function selectSession(sessionId, { reload = false } = {}) {
   try {
     const query = reload ? "?reload=1" : "";
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}${query}`);
-    state.planDismissedSig = "";
+    if (state.currentSessionId !== sessionId) return;
     state.snapshot = data.snapshot;
+    state.activity = data.activity || null;
     renderHeaderMeta();
     renderPlan();
+    renderActivityDock();
     renderAllMessages();
     renderPermissions();
   } catch (err) {
+    if (state.currentSessionId !== sessionId) return;
     showToast(`加载会话失败：${err.message}`);
   }
 }
@@ -2383,12 +3073,16 @@ async function createNewSession() {
   try {
     const data = await api("/api/sessions", { method: "POST", body: JSON.stringify({}) });
     state.snapshot = data.snapshot;
+    state.activity = null;
+    state.activityDismissedSig = "";
+    closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId);
     renderHeaderMeta();
     renderPlan();
+    renderActivityDock();
     renderAllMessages();
     renderPermissions();
     closeDrawer();
@@ -2449,12 +3143,16 @@ async function forkCurrentSession() {
       method: "POST",
     });
     state.snapshot = data.snapshot;
+    state.activity = null;
+    state.activityDismissedSig = "";
+    closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId, { silent: true });
     renderHeaderMeta();
     renderPlan();
+    renderActivityDock();
     renderAllMessages();
     renderPermissions();
     await refreshSessions();
@@ -2485,12 +3183,16 @@ async function rewindToMessage(messageId) {
       body: JSON.stringify({ messageId }),
     });
     state.snapshot = data.snapshot;
+    state.activity = null;
+    state.activityDismissedSig = "";
+    closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId, { silent: true });
     renderHeaderMeta();
     renderPlan();
+    renderActivityDock();
     renderAllMessages();
     renderPermissions();
 
@@ -2999,6 +3701,16 @@ function handleWsMessage(msg) {
     return;
   }
 
+  if (msg.type === "activity_update" && msg.sessionId === state.currentSessionId) {
+    state.activity = msg.activity || null;
+    renderActivityDock();
+    refreshLinkedToolCards();
+    if (state.activityDetail.open) {
+      refreshActivityDetail({ silent: true }).catch(() => {});
+    }
+    return;
+  }
+
   if (msg.sessionId !== state.currentSessionId || !state.snapshot) return;
 
   if (msg.type === "turn_start") {
@@ -3118,6 +3830,22 @@ el.sidebarQuotaBtn.addEventListener("click", () => {
 el.closeQuotaBtn.addEventListener("click", closeQuotaSheet);
 el.quotaSheetBackdrop.addEventListener("click", closeQuotaSheet);
 el.refreshQuotaBtn.addEventListener("click", () => fetchQuota({ force: true, silent: false }));
+el.closeActivityBtn.addEventListener("click", closeActivityDetail);
+el.activitySheetBackdrop.addEventListener("click", closeActivityDetail);
+el.refreshActivityBtn.addEventListener("click", () => refreshActivityDetail({ silent: false }));
+el.activitySheetBody.addEventListener("click", async (ev) => {
+  const copyBtn = ev.target.closest(".copy-code-btn");
+  if (!copyBtn) return;
+  const origLabel = copyBtn.dataset.origLabel || copyBtn.textContent || "复制";
+  copyBtn.dataset.origLabel = origLabel;
+  try {
+    await navigator.clipboard.writeText(copyBtn.dataset.copy || "");
+    copyBtn.textContent = "已复制";
+    setTimeout(() => (copyBtn.textContent = origLabel), 1400);
+  } catch {
+    showToast("复制失败，请手动选中");
+  }
+});
 
 // File browser & viewer wiring
 el.closeFileModalBtn.addEventListener("click", closeFileModal);
@@ -3386,6 +4114,7 @@ document.addEventListener("keydown", (ev) => {
     if (activeConfirmResolver) closeConfirmModal(false);
     else if (!el.lightboxBackdrop.hidden) closeLightbox();
     else if (!el.fileModal.hidden) closeFileModal();
+    else if (!el.activitySheet.hidden) closeActivityDetail();
     else if (!el.quotaSheet.hidden) closeQuotaSheet();
     else if (!el.configSheet.hidden) closeConfigSheet();
     return;

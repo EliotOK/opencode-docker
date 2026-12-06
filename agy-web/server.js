@@ -4,6 +4,12 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { AcpBridge } from "./acp-bridge.js";
 import { listLocalDirectory, openRawLocalFile, readLocalFile } from "./local-files.js";
+import {
+  activitySignature,
+  readSessionActivity,
+  readSubagentDetail,
+  readTaskDetail,
+} from "./session-activity.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 14098;
@@ -150,6 +156,76 @@ export function startAgyWeb(options = {}) {
     });
 
   const sockets = new Set();
+  const activityPollMs = Math.max(40, Number(options.activityPollMs) || 1200);
+  const activityCache = new Map(); // sessionId -> { sig, activity }
+  const recentActivityTouch = new Map(); // sessionId -> timestamp ms
+  let activityTimer = null;
+
+  function broadcastToSession(sessionId, event) {
+    const payload = JSON.stringify(event);
+    for (const ws of sockets) {
+      if (ws.data?.sessionId !== sessionId) continue;
+      try {
+        ws.send(payload);
+      } catch {
+        sockets.delete(ws);
+      }
+    }
+  }
+
+  function subscribedSessionIds() {
+    const ids = new Set();
+    for (const ws of sockets) {
+      if (ws.data?.sessionId) ids.add(ws.data.sessionId);
+    }
+    return ids;
+  }
+
+  function pollSessionActivity(sessionId, { force = false } = {}) {
+    if (!sessionId) return null;
+    const activity = readSessionActivity(brainRoot, sessionId);
+    const sig = activitySignature(activity);
+    const prev = activityCache.get(sessionId);
+    if (force || !prev || prev.sig !== sig) {
+      activityCache.set(sessionId, { sig, activity });
+      broadcastToSession(sessionId, { type: "activity_update", sessionId, activity });
+    }
+    return activity;
+  }
+
+  function needsActivityPolling(sessionId) {
+    if (bridge.sessions.get(sessionId)?.running) return true;
+    const cached = activityCache.get(sessionId);
+    if (cached?.activity?.activeCount > 0) return true;
+    const touched = recentActivityTouch.get(sessionId) || 0;
+    return Date.now() - touched < 6000;
+  }
+
+  function syncActivityPolling() {
+    const subs = subscribedSessionIds();
+    const active = [...subs].filter((sid) => needsActivityPolling(sid));
+    if (active.length === 0) {
+      if (activityTimer) {
+        clearInterval(activityTimer);
+        activityTimer = null;
+      }
+      return;
+    }
+    if (!activityTimer) {
+      activityTimer = setInterval(() => {
+        const currentSubs = subscribedSessionIds();
+        const stillActive = [...currentSubs].filter((sid) => needsActivityPolling(sid));
+        if (stillActive.length === 0) {
+          clearInterval(activityTimer);
+          activityTimer = null;
+          return;
+        }
+        for (const sid of stillActive) {
+          pollSessionActivity(sid);
+        }
+      }, activityPollMs);
+    }
+  }
 
   const unsubscribe = bridge.subscribe((event) => {
     const payload = JSON.stringify(event);
@@ -167,6 +243,27 @@ export function startAgyWeb(options = {}) {
         }
       } catch {
         sockets.delete(ws);
+      }
+    }
+    if (event.type === "session_deleted" && event.sessionId) {
+      activityCache.delete(event.sessionId);
+      recentActivityTouch.delete(event.sessionId);
+      syncActivityPolling();
+      return;
+    }
+    if (
+      event.sessionId &&
+      (event.type === "turn_start" ||
+        event.type === "turn_end" ||
+        event.type === "turn_error" ||
+        (event.type === "session_update" &&
+          (event.update?.sessionUpdate === "tool_call" ||
+            event.update?.sessionUpdate === "tool_call_update")))
+    ) {
+      recentActivityTouch.set(event.sessionId, Date.now());
+      if (subscribedSessionIds().has(event.sessionId)) {
+        pollSessionActivity(event.sessionId);
+        syncActivityPolling();
       }
     }
   });
@@ -274,16 +371,23 @@ export function startAgyWeb(options = {}) {
         }
         if (msg.type === "subscribe") {
           ws.data.sessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
-          if (ws.data.sessionId && !msg.silent) {
-            const state = bridge.sessions.get(ws.data.sessionId);
-            if (state?.loaded) {
-              ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state) }));
+          if (ws.data.sessionId) {
+            if (!msg.silent) {
+              const state = bridge.sessions.get(ws.data.sessionId);
+              if (state?.loaded) {
+                ws.send(JSON.stringify({ type: "session_snapshot", snapshot: bridge.snapshot(state) }));
+              }
             }
+            const activity = readSessionActivity(brainRoot, ws.data.sessionId);
+            activityCache.set(ws.data.sessionId, { sig: activitySignature(activity), activity });
+            ws.send(JSON.stringify({ type: "activity_update", sessionId: ws.data.sessionId, activity }));
           }
+          syncActivityPolling();
         }
       },
       close(ws) {
         sockets.delete(ws);
+        syncActivityPolling();
       },
     },
   });
@@ -294,6 +398,10 @@ export function startAgyWeb(options = {}) {
     url: server.url,
     port: server.port,
     async stop(force = true) {
+      if (activityTimer) {
+        clearInterval(activityTimer);
+        activityTimer = null;
+      }
       unsubscribe();
       for (const ws of sockets) {
         try {
@@ -442,7 +550,23 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
     return jsonResponse({ snapshot }, { status: 201, setCookie });
   }
 
-  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|rewind|config|prompt|cancel))?$/);
+  const taskDetailMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/tasks\/([^/]+)$/);
+  if (taskDetailMatch && method === "GET") {
+    const sessionId = decodeURIComponent(taskDetailMatch[1]);
+    const taskId = decodeURIComponent(taskDetailMatch[2]);
+    const detail = readTaskDetail(brainRoot, sessionId, taskId);
+    return jsonResponse(detail, { setCookie });
+  }
+
+  const subagentDetailMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)$/);
+  if (subagentDetailMatch && method === "GET") {
+    const sessionId = decodeURIComponent(subagentDetailMatch[1]);
+    const subagentId = decodeURIComponent(subagentDetailMatch[2]);
+    const detail = readSubagentDetail(brainRoot, sessionId, subagentId);
+    return jsonResponse(detail, { setCookie });
+  }
+
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(fork|rewind|config|prompt|cancel|activity))?$/);
   if (sessionMatch) {
     const sessionId = decodeURIComponent(sessionMatch[1]);
     const action = sessionMatch[2] || "";
@@ -450,7 +574,12 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
     if (!action && method === "GET") {
       const forceReload = url.searchParams.get("reload") === "1";
       const snapshot = await bridge.loadSession(sessionId, { forceReload });
-      return jsonResponse({ snapshot }, { setCookie });
+      const activity = readSessionActivity(brainRoot, sessionId);
+      return jsonResponse({ snapshot, activity }, { setCookie });
+    }
+    if (action === "activity" && method === "GET") {
+      const activity = readSessionActivity(brainRoot, sessionId);
+      return jsonResponse({ activity }, { setCookie });
     }
     if (!action && method === "DELETE") {
       const result = await bridge.deleteSession(sessionId);

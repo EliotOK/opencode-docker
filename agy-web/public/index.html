@@ -90,6 +90,7 @@
       </header>
 
       <section id="plan-dock" class="plan-dock" hidden></section>
+      <section id="activity-dock" class="activity-dock" hidden></section>
 
       <section id="messages-viewport" class="messages-viewport" aria-live="polite">
         <div id="messages" class="messages"></div>
@@ -151,6 +152,25 @@
       </div>
     </div>
     <div id="quota-sheet-body" class="sheet-body"></div>
+  </section>
+
+  <div id="activity-sheet-backdrop" class="sheet-backdrop" hidden></div>
+  <section id="activity-sheet" class="config-sheet activity-sheet" role="dialog" aria-modal="true" aria-label="后台活动详情" hidden>
+    <div class="sheet-header">
+      <div class="activity-sheet-title-wrap">
+        <h2 id="activity-sheet-title">后台活动详情</h2>
+        <span id="activity-sheet-subtitle" class="activity-sheet-subtitle"></span>
+      </div>
+      <div class="sheet-header-actions">
+        <button id="refresh-activity-btn" class="icon-btn" type="button" title="刷新详情" aria-label="刷新详情">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button id="close-activity-btn" class="icon-btn" type="button" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="activity-sheet-body" class="sheet-body activity-sheet-body"></div>
   </section>
 
   <div id="file-modal-backdrop" class="sheet-backdrop" hidden></div>

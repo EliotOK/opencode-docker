@@ -8,6 +8,12 @@ import {
   hydrateMessagesWithTranscriptImages,
 } from "../agy-web/acp-bridge.js";
 import { highlightCodeLines, parseLocalFileHref, renderMarkdown } from "../agy-web/public/markdown.js";
+import {
+  cleanTerminalLog,
+  readSessionActivity,
+  readSubagentDetail,
+  readTaskDetail,
+} from "../agy-web/session-activity.js";
 import { startAgyWeb } from "../agy-web/server.js";
 
 const MOCK_ACP_SCRIPT = `
@@ -1356,4 +1362,431 @@ test("agy-web markdown renderer parses file links, KaTeX math, highlight.js code
   expect(highlighted[0]).toBe('<span class="hljs-comment">/* line 1</span>');
   expect(highlighted[1]).toBe('<span class="hljs-comment">line 2 */</span>');
   expect(highlighted[2]).toContain('<span class="hljs-keyword">const</span>');
+});
+
+test("session-activity aggregates live background tasks, subagents, restarts, and FIFO tool timelines", async () => {
+  const brainRoot = await mkdtemp(path.join(os.tmpdir(), "agy-activity-unit-"));
+  const parentId = "ses_parent_1";
+  const subA = "sub_alpha_1";
+  const subB = "sub_beta_2";
+  const otherSub = "sub_unrelated_9";
+
+  try {
+    expect(cleanTerminalLog("\x1b[32mdownloading 10%\rdownloading 100%\x1b[0m\ndone")).toBe(
+      "downloading 100%\ndone",
+    );
+
+    const parentLogs = path.join(brainRoot, parentId, ".system_generated", "logs");
+    const parentTasks = path.join(brainRoot, parentId, ".system_generated", "tasks");
+    const parentMsgs = path.join(brainRoot, parentId, ".system_generated", "messages");
+    await mkdir(parentLogs, { recursive: true });
+    await mkdir(parentTasks, { recursive: true });
+    await mkdir(parentMsgs, { recursive: true });
+
+    const parentTranscript = [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:00Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"bun test --watch"',
+              toolSummary: '"Run background build"',
+              WaitMsBeforeAsync: "500",
+            },
+          },
+          {
+            name: "invoke_subagent",
+            args: {
+              Role: '"Code Researcher"',
+              TypeName: '"research"',
+              Model: '"flash_lite"',
+              Prompt: '"Inspect package.json and report name"',
+            },
+          },
+          {
+            name: "invoke_subagent",
+            args: {
+              Role: '"Killed Worker"',
+              TypeName: '"self"',
+              Prompt: '"Do slow work"',
+            },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-06T10:00:01Z",
+        content: [
+          "Created At: 2026-12-06T10:00:01Z",
+          `Tool is running as a background task with task id: ${parentId}/task-2`,
+          "Task Description: bun test --watch",
+          `Task logs are available at: file://${path.join(parentTasks, "task-2.log")}`,
+        ].join("\n"),
+      },
+      {
+        step_index: 3,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:02Z",
+        content: `Created the following subagent:\n{\n  "conversationId": "${subA}",\n  "logAbsoluteUri": "file://${brainRoot}/${subA}/.system_generated/logs/transcript.jsonl"\n}`,
+      },
+      {
+        step_index: 4,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:02Z",
+        content: `Created the following subagent:\n{\n  "conversationId": "${subB}"\n}`,
+      },
+      {
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:05Z",
+        tool_calls: [
+          {
+            name: "manage_subagents",
+            args: {
+              Action: '"kill"',
+              ConversationIds: JSON.stringify([subB]),
+            },
+          },
+        ],
+      },
+    ];
+    await writeFile(
+      path.join(parentLogs, "transcript.jsonl"),
+      parentTranscript.map((e) => JSON.stringify(e)).join("\n") + "\n",
+    );
+    await writeFile(
+      path.join(parentTasks, "task-2.log"),
+      "\x1b[36mstep 1\rstep 2 compiling...\x1b[0m\n",
+    );
+
+    // Subagent A currently running two parallel tools (first completed, second still running).
+    const subALogs = path.join(brainRoot, subA, ".system_generated", "logs");
+    await mkdir(subALogs, { recursive: true });
+    await writeFile(
+      path.join(subALogs, "transcript.jsonl"),
+      [
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:03Z",
+          model: "gemini-4-hydrogen",
+          thinking: "Checking package metadata first.",
+          tool_calls: [
+            { name: "read_file", args: { Path: '"/home/bun/workspace/agy-web/package.json"' } },
+            { name: "grep_search", args: { Query: '"activity"' } },
+          ],
+        },
+        {
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:04Z",
+          content: "Created At: 2026-12-06T10:00:04Z\nCompleted At: 2026-12-06T10:00:04Z\n{\"name\": \"agy-web\"}",
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+
+    // Unrelated subagent dir on disk should never be readable via parentId.
+    const otherLogs = path.join(brainRoot, otherSub, ".system_generated", "logs");
+    await mkdir(otherLogs, { recursive: true });
+    await writeFile(path.join(otherLogs, "transcript.jsonl"), "{}\n");
+
+    const runningAct = readSessionActivity(brainRoot, parentId);
+    expect(runningAct.activeCount).toBe(2);
+    expect(runningAct.tasks).toHaveLength(1);
+    expect(runningAct.tasks[0].id).toBe("task-2");
+    expect(runningAct.tasks[0].title).toBe("Run background build");
+    expect(runningAct.tasks[0].status).toBe("running");
+    expect(runningAct.tasks[0].preview).toBe("step 2 compiling...");
+
+    expect(runningAct.subagents).toHaveLength(2);
+    const sa = runningAct.subagents.find((s) => s.conversationId === subA);
+    const sb = runningAct.subagents.find((s) => s.conversationId === subB);
+    expect(sa.status).toBe("running");
+    expect(sa.role).toBe("Code Researcher");
+    expect(sa.model).toBe("gemini-4-hydrogen");
+    expect(sa.stepCount).toBe(1);
+    expect(sb.status).toBe("stopped");
+
+    // Verify FIFO tool matching in subagent detail: first tool got output + completed, second stays running.
+    const subDetail = readSubagentDetail(brainRoot, parentId, subA);
+    const toolEvents = subDetail.events.filter((e) => e.kind === "tool");
+    expect(toolEvents).toHaveLength(2);
+    expect(toolEvents[0].toolName).toBe("read_file");
+    expect(toolEvents[0].status).toBe("completed");
+    expect(toolEvents[0].output).toContain('"agy-web"');
+    expect(toolEvents[1].toolName).toBe("grep_search");
+    expect(toolEvents[1].status).toBe("running");
+
+    // Verify failed run_command (outer status DONE) is flagged failed, and prior hasError resets after revival.
+    await writeFile(
+      path.join(subALogs, "transcript.jsonl"),
+      [
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "ERROR",
+          created_at: "2026-12-06T10:00:03Z",
+          content: "transient error",
+        },
+        {
+          step_index: 2,
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:04Z",
+          content: "<SYSTEM_MESSAGE>\n[Message] sender=parent content=retry please\n</SYSTEM_MESSAGE>",
+        },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:05Z",
+          tool_calls: [{ name: "run_command", args: { CommandLine: '"grep foo bar"' } }],
+        },
+        {
+          step_index: 4,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:06Z",
+          content: "Command failed to run: fork/exec /bin/agy: operation not permitted.",
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+    const revivedAct = readSessionActivity(brainRoot, parentId);
+    const revivedSub = revivedAct.subagents.find((s) => s.conversationId === subA);
+    expect(revivedSub.status).toBe("running");
+    const revivedDetail = readSubagentDetail(brainRoot, parentId, subA);
+    const failedCmdEv = revivedDetail.events.find((e) => e.kind === "tool" && e.toolName === "run_command");
+    expect(failedCmdEv.status).toBe("failed");
+
+    expect(() => readSubagentDetail(brainRoot, parentId, otherSub)).toThrow();
+    expect(() => readTaskDetail(brainRoot, parentId, "../escape")).toThrow();
+
+    // Now finish both the background task and subagent A via messages/*.json.
+    await writeFile(
+      path.join(parentMsgs, "msg-task.json"),
+      JSON.stringify({
+        id: "msg-task",
+        sender: `${parentId}/task-2`,
+        timestamp: "2026-12-06T10:00:12Z",
+        renderDetails: { messageTitle: "Run background build finished" },
+        content:
+          `Task id "${parentId}/task-2" finished with result:\nDuration: 11s\nCommand exited with code 0.\n\nCommand output:\nALL TESTS GREEN\nLog: file:///tmp/task-2.log`,
+      }),
+    );
+    await writeFile(
+      path.join(parentMsgs, "msg-sub.json"),
+      JSON.stringify({
+        id: "msg-sub",
+        sender: subA,
+        timestamp: "2026-12-06T10:00:15Z",
+        renderDetails: { messageTitle: "Message from Code Researcher (research)" },
+        content: "Package name is agy-web.",
+      }),
+    );
+    await writeFile(
+      path.join(subALogs, "transcript.jsonl"),
+      [
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:03Z",
+          model: "gemini-4-hydrogen",
+          tool_calls: [{ name: "read_file", args: { Path: '"/home/bun/workspace/agy-web/package.json"' } }],
+        },
+        {
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:04Z",
+          content: "OK",
+        },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:15Z",
+          content: "Reported package name to parent.",
+        },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join("\n") + "\n",
+    );
+
+    const doneAct = readSessionActivity(brainRoot, parentId);
+    expect(doneAct.activeCount).toBe(0);
+    expect(doneAct.tasks[0].status).toBe("completed");
+    expect(doneAct.tasks[0].exitCode).toBe(0);
+    expect(doneAct.tasks[0].durationText).toBe("11s");
+    expect(doneAct.tasks[0].preview).toBe("ALL TESTS GREEN");
+    const saDone = doneAct.subagents.find((s) => s.conversationId === subA);
+    expect(saDone.status).toBe("completed");
+    expect(saDone.lastReplyPreview).toBe("Package name is agy-web.");
+
+    const td = readTaskDetail(brainRoot, parentId, "task-2");
+    expect(td.log).toContain("step 2 compiling...");
+    expect(td.finalResult).toContain("ALL TESTS GREEN");
+  } finally {
+    await rm(brainRoot, { recursive: true, force: true });
+  }
+});
+
+test("agy-web serves session activity endpoints and pushes live WebSocket activity_update events", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-activity-e2e-"));
+  const mockPath = path.join(dir, "mock-acp.js");
+  const brainRoot = path.join(dir, "brain");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT, "utf8");
+
+  const sid = "ses_existing";
+  const subId = "sub_live_1";
+  const parentLogs = path.join(brainRoot, sid, ".system_generated", "logs");
+  const parentTasks = path.join(brainRoot, sid, ".system_generated", "tasks");
+  const parentMsgs = path.join(brainRoot, sid, ".system_generated", "messages");
+  const subLogs = path.join(brainRoot, subId, ".system_generated", "logs");
+  await mkdir(parentLogs, { recursive: true });
+  await mkdir(parentTasks, { recursive: true });
+  await mkdir(parentMsgs, { recursive: true });
+  await mkdir(subLogs, { recursive: true });
+
+  await writeFile(
+    path.join(parentLogs, "transcript.jsonl"),
+    [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:00Z",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: '"sleep 5"', toolSummary: '"Long job"' } },
+          { name: "invoke_subagent", args: { Role: '"Live Helper"', TypeName: '"research"', Prompt: '"Help"' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-06T10:00:01Z",
+        content: `Tool is running as a background task with task id: ${sid}/task-2`,
+      },
+      {
+        step_index: 3,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:01Z",
+        content: `Created the following subagent:\n{"conversationId": "${subId}"}`,
+      },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n") + "\n",
+  );
+  await writeFile(path.join(parentTasks, "task-2.log"), "tick 1\n");
+
+  const inst = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: dir,
+    brainRoot,
+    acpCommand: [process.execPath, mockPath],
+    activityPollMs: 60,
+  });
+
+  try {
+    const base = `http://127.0.0.1:${inst.port}`;
+
+    // Session load includes activity payload directly.
+    const sesRes = await fetch(`${base}/api/sessions/${sid}`);
+    expect(sesRes.status).toBe(200);
+    const sesData = await sesRes.json();
+    expect(sesData.activity.activeCount).toBe(2);
+    expect(sesData.activity.tasks[0].preview).toBe("tick 1");
+    expect(sesData.activity.subagents[0].role).toBe("Live Helper");
+
+    // Direct activity, task detail, and subagent detail endpoints work & enforce boundaries.
+    const actRes = await fetch(`${base}/api/sessions/${sid}/activity`);
+    expect(actRes.status).toBe(200);
+    expect((await actRes.json()).activity.activeCount).toBe(2);
+
+    const taskRes = await fetch(`${base}/api/sessions/${sid}/tasks/task-2`);
+    expect(taskRes.status).toBe(200);
+    expect((await taskRes.json()).log).toContain("tick 1");
+
+    const subRes = await fetch(`${base}/api/sessions/${sid}/subagents/${subId}`);
+    expect(subRes.status).toBe(200);
+    expect((await subRes.json()).subagent.status).toBe("running");
+
+    const missingSubRes = await fetch(`${base}/api/sessions/${sid}/subagents/not_a_child`);
+    expect(missingSubRes.status).toBe(404);
+
+    // WebSocket receives initial activity_update and subsequent live updates on disk changes.
+    const ws = new WebSocket(`ws://127.0.0.1:${inst.port}/ws?sessionId=${sid}`);
+    const events = [];
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "subscribe", sessionId: sid, silent: true }));
+        resolve();
+      });
+      ws.addEventListener("error", reject);
+    });
+    ws.addEventListener("message", (ev) => {
+      try {
+        events.push(JSON.parse(String(ev.data)));
+      } catch {
+        // Ignore.
+      }
+    });
+
+    const waitForEvent = async (pred, timeoutMs = 2500) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const hit = events.find(pred);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      throw new Error(`Timed out waiting for WS event; got ${events.length} events`);
+    };
+
+    const initialEv = await waitForEvent((e) => e.type === "activity_update" && e.activity?.activeCount === 2);
+    expect(initialEv.activity.tasks[0].preview).toBe("tick 1");
+
+    // Mutate task log & subagent transcript while subscribed; expect live push.
+    await writeFile(path.join(parentTasks, "task-2.log"), "tick 1\ntick 2 progress\n");
+    await writeFile(
+      path.join(subLogs, "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-06T10:00:05Z",
+        tool_calls: [{ name: "read_file", args: { Path: '"/tmp/foo.txt"' } }],
+      }) + "\n",
+    );
+
+    const updatedEv = await waitForEvent(
+      (e) =>
+        e.type === "activity_update" &&
+        e.activity?.tasks?.[0]?.preview === "tick 2 progress" &&
+        e.activity?.subagents?.[0]?.stepCount === 1,
+    );
+    expect(updatedEv.activity.subagents[0].currentActivity).toBe("读取 foo.txt");
+
+    ws.close();
+  } finally {
+    await inst.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
