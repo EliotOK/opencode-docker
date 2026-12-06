@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -7,6 +7,7 @@ import {
   extractPlanEntriesFromToolCall,
   hydrateMessagesWithTranscriptImages,
 } from "../agy-web/acp-bridge.js";
+import { highlightCodeLines, parseLocalFileHref, renderMarkdown } from "../agy-web/public/markdown.js";
 import { startAgyWeb } from "../agy-web/server.js";
 
 const MOCK_ACP_SCRIPT = `
@@ -1133,4 +1134,226 @@ test("agy-web maps update_steps to plan dock, unwraps tool outputs, and hydrates
     await instance.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("agy-web serves local file browser API safely across workspace and symlinked artifacts root", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-files-"));
+  const workspaceDir = path.join(dir, "workspace");
+  const realBrainDir = path.join(dir, "real-brain");
+  const linkedBrainDir = path.join(dir, "linked-brain");
+  const outsideDir = path.join(dir, "outside");
+
+  await mkdir(path.join(workspaceDir, "docs"), { recursive: true });
+  await mkdir(path.join(realBrainDir, "conv-1"), { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  await symlink(realBrainDir, linkedBrainDir);
+
+  await writeFile(path.join(workspaceDir, "hello.js"), "const greeting = 'hi';\nexport default greeting;\n");
+  await writeFile(path.join(workspaceDir, ".hidden-note"), "secret-ish hidden file\n");
+  await writeFile(path.join(workspaceDir, "docs", "笔记.md"), "# 标题\n\n参见 [hello](../hello.js#L1)\n");
+  await writeFile(path.join(workspaceDir, "docs", "plot.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>');
+  await writeFile(path.join(workspaceDir, "docs", "pixel.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  await writeFile(path.join(workspaceDir, "docs", "blob.bin"), Buffer.from([0x01, 0x00, 0x02, 0x00, 0xff]));
+  await writeFile(path.join(workspaceDir, "docs", "huge.txt"), "a".repeat(600 * 1024));
+  await writeFile(path.join(realBrainDir, "conv-1", "plan.md"), "# Artifact Plan\n");
+  await writeFile(path.join(outsideDir, "secret.txt"), "do not leak\n");
+  await symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
+
+  const mockPath = path.join(dir, "mock-acp.js");
+  await writeFile(mockPath, MOCK_ACP_SCRIPT);
+
+  const instance = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: workspaceDir,
+    brainRoot: linkedBrainDir,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
+  const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
+  const url = (p) => new URL(p, instance.url);
+
+  try {
+    // Unauthenticated requests are blocked.
+    expect((await fetch(url("/api/files/list"))).status).toBe(401);
+    expect((await fetch(url("/api/files/read?path=hello.js"))).status).toBe(401);
+    expect((await fetch(url("/api/files/raw?path=hello.js"))).status).toBe(401);
+    expect((await fetch(url("/vendor/libs.js"))).status).toBe(401);
+
+    // Static vendor assets are served safely and path traversal is rejected.
+    const vendorJs = await fetch(url("/vendor/libs.js"), { headers: auth });
+    expect(vendorJs.status).toBe(200);
+    expect(vendorJs.headers.get("content-type")).toContain("application/javascript");
+    const katexCss = await fetch(url("/vendor/katex.min.css"), { headers: auth });
+    expect(katexCss.status).toBe(200);
+    expect(katexCss.headers.get("content-type")).toContain("text/css");
+    const katexFont = await fetch(url("/vendor/fonts/KaTeX_Main-Regular.woff2"), { headers: auth });
+    expect(katexFont.status).toBe(200);
+    expect(katexFont.headers.get("content-type")).toBe("font/woff2");
+    expect((await fetch(url("/vendor/../server.js"), { headers: auth })).status).toBe(404);
+
+    // Directory listing sorts dirs first, hides dot-files by default, and drops escaping symlinks.
+    const listDefault = await (await fetch(url("/api/files/list"), { headers: auth })).json();
+    expect(listDefault.isRoot).toBe(true);
+    expect(listDefault.hiddenCount).toBe(1);
+    expect(listDefault.entries.map((e) => e.name)).toEqual(["docs", "hello.js"]);
+    expect(listDefault.roots.map((r) => r.id)).toEqual(["workspace", "artifacts"]);
+
+    const listHidden = await (await fetch(url("/api/files/list?showHidden=1"), { headers: auth })).json();
+    expect(listHidden.entries.some((e) => e.name === ".hidden-note")).toBe(true);
+    expect(listHidden.entries.some((e) => e.name === "escape-link.txt")).toBe(false);
+
+    // Read file via file:// URL with percent-encoded Chinese filename and line fragment.
+    const encodedUri = `file://${workspaceDir}/docs/${encodeURIComponent("笔记.md")}#L1-L3`;
+    const mdRes = await (
+      await fetch(url(`/api/files/read?path=${encodeURIComponent(encodedUri)}`), { headers: auth })
+    ).json();
+    expect(mdRes.kind).toBe("text");
+    expect(mdRes.isMarkdown).toBe(true);
+    expect(mdRes.name).toBe("笔记.md");
+    expect(mdRes.content).toContain("# 标题");
+
+    // Relative link resolution using `base` directory.
+    const relRes = await (
+      await fetch(
+        url(`/api/files/read?path=${encodeURIComponent("../hello.js")}&base=${encodeURIComponent(path.join(workspaceDir, "docs"))}`),
+        { headers: auth },
+      )
+    ).json();
+    expect(relRes.kind).toBe("text");
+    expect(relRes.language).toBe("javascript");
+    expect(relRes.lineCount).toBe(3);
+
+    // Read artifact through symlinked brainRoot.
+    const artRes = await (
+      await fetch(url(`/api/files/read?path=${encodeURIComponent(path.join(linkedBrainDir, "conv-1", "plan.md"))}`), {
+        headers: auth,
+      })
+    ).json();
+    expect(artRes.kind).toBe("text");
+    expect(artRes.rootId).toBe("artifacts");
+    expect(artRes.content).toContain("# Artifact Plan");
+
+    // Image, SVG, binary, huge text, and directory read handling.
+    const imgRes = await (await fetch(url("/api/files/read?path=docs/pixel.png"), { headers: auth })).json();
+    expect(imgRes.kind).toBe("image");
+    expect(imgRes.mimeType).toBe("image/png");
+
+    const svgRes = await (await fetch(url("/api/files/read?path=docs/plot.svg"), { headers: auth })).json();
+    expect(svgRes.kind).toBe("svg");
+    expect(svgRes.content).toContain("<svg");
+
+    const binRes = await (await fetch(url("/api/files/read?path=docs/blob.bin"), { headers: auth })).json();
+    expect(binRes.kind).toBe("binary");
+
+    const hugeRes = await (await fetch(url("/api/files/read?path=docs/huge.txt"), { headers: auth })).json();
+    expect(hugeRes.kind).toBe("text");
+    expect(hugeRes.truncated).toBe(true);
+    expect(hugeRes.content.length).toBeLessThan(600 * 1024);
+
+    const dirRead = await (await fetch(url("/api/files/read?path=docs"), { headers: auth })).json();
+    expect(dirRead.kind).toBe("directory");
+
+    // Raw endpoint serves sandboxed CSP for SVG and attachment header on download=1.
+    const rawSvg = await fetch(url("/api/files/raw?path=docs/plot.svg"), { headers: auth });
+    expect(rawSvg.status).toBe(200);
+    expect(rawSvg.headers.get("content-type")).toBe("image/svg+xml");
+    expect(rawSvg.headers.get("content-security-policy")).toContain("sandbox");
+
+    const dlMd = await fetch(url(`/api/files/raw?path=${encodeURIComponent("docs/笔记.md")}&download=1`), {
+      headers: auth,
+    });
+    expect(dlMd.status).toBe(200);
+    expect(dlMd.headers.get("content-disposition")).toContain("attachment;");
+    expect(dlMd.headers.get("content-disposition")).toContain(encodeURIComponent("笔记.md"));
+
+    // Path traversal, outside absolute path, and escaping symlinks are all forbidden.
+    expect((await fetch(url("/api/files/read?path=../outside/secret.txt"), { headers: auth })).status).toBe(403);
+    expect(
+      (await fetch(url(`/api/files/read?path=${encodeURIComponent(path.join(outsideDir, "secret.txt"))}`), {
+        headers: auth,
+      })).status,
+    ).toBe(403);
+    expect((await fetch(url("/api/files/read?path=escape-link.txt"), { headers: auth })).status).toBe(403);
+    expect((await fetch(url("/api/files/raw?path=escape-link.txt"), { headers: auth })).status).toBe(403);
+  } finally {
+    await instance.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-web markdown renderer parses file links, KaTeX math, highlight.js code, and strips unsafe XSS", () => {
+  expect(parseLocalFileHref("file:///home/bun/workspace/agy-web/server.js#L10-L25")).toEqual({
+    path: "/home/bun/workspace/agy-web/server.js",
+    lineStart: 10,
+    lineEnd: 25,
+    rawFragment: "L10-L25",
+  });
+  expect(parseLocalFileHref("file:///home/bun/workspace/%E7%AC%94%E8%AE%B0.md#L7")).toEqual({
+    path: "/home/bun/workspace/笔记.md",
+    lineStart: 7,
+    lineEnd: 7,
+    rawFragment: "L7",
+  });
+  expect(parseLocalFileHref("agy-web/server.js:12-30")).toEqual({
+    path: "agy-web/server.js",
+    lineStart: 12,
+    lineEnd: 30,
+    rawFragment: "",
+  });
+  expect(parseLocalFileHref("https://example.com")).toBeNull();
+  expect(parseLocalFileHref("javascript:alert(1)")).toBeNull();
+  expect(parseLocalFileHref("sidecar://panel")).toBeNull();
+  expect(parseLocalFileHref("#heading")).toBeNull();
+
+  const html = renderMarkdown(
+    [
+      "打开 [`server.js`](file:///home/bun/workspace/agy-web/server.js#L10-L25) 或 [文档](./docs/note.md)。",
+      "",
+      "![曲线图](plots/curve.png)",
+      "",
+      "预算每月 $10 到 $20，更新律 $\\alpha + \\beta_i = \\gamma$。",
+      "",
+      "$$",
+      "Q_{t+1}(a) = Q_t(a) + \\alpha (r_t - Q_t(a))",
+      "$$",
+      "",
+      "```python",
+      "def update(q, r, alpha=0.1):",
+      "    return q + alpha * (r - q)",
+      "```",
+      "",
+      "| 列 A | 列 B |",
+      "| --- | ---: |",
+      "| 1 | 2 |",
+      "",
+      "- [x] 已完成",
+      "- [ ] 待办",
+      "",
+      "安全测试：<script>alert(1)</script> 和 [点我](javascript:alert(2))",
+    ].join("\n"),
+    { basePath: "/home/bun/workspace" },
+  );
+
+  expect(html).toContain('class="md-file-link"');
+  expect(html).toContain('data-file-path="/home/bun/workspace/agy-web/server.js"');
+  expect(html).toContain('data-line-start="10"');
+  expect(html).toContain('data-line-end="25"');
+  expect(html).toContain("L10–25");
+  expect(html).toContain('data-file-base="/home/bun/workspace"');
+  expect(html).toContain('/api/files/raw?path=plots%2Fcurve.png');
+  expect(html).toContain("预算每月 $10 到 $20");
+  expect(html).toContain("katex");
+  expect(html).toContain("md-math-block");
+  expect(html).toContain("hljs-keyword");
+  expect(html).toContain('class="md-table-wrap"');
+  expect(html).toContain('class="task-list"');
+  expect(html).not.toContain("<script>");
+  expect(html).not.toContain("javascript:alert(2)");
+
+  const highlighted = highlightCodeLines("/* line 1\nline 2 */\nconst v = 1;", "javascript");
+  expect(highlighted).toHaveLength(3);
+  expect(highlighted[0]).toBe('<span class="hljs-comment">/* line 1</span>');
+  expect(highlighted[1]).toBe('<span class="hljs-comment">line 2 */</span>');
+  expect(highlighted[2]).toContain('<span class="hljs-keyword">const</span>');
 });

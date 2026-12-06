@@ -28,3 +28,4 @@ config/chat/.gitignore
 config/chat/memory-mcp/node_modules/
 /memory-web/node_modules/
 /memory-web/dist/
+/agy-web/node_modules/

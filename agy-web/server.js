@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { AcpBridge } from "./acp-bridge.js";
+import { listLocalDirectory, openRawLocalFile, readLocalFile } from "./local-files.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 14098;
@@ -12,9 +13,16 @@ const STATIC_FILES = new Map([
   ["/", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["/index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
+  ["/markdown.js", { file: "markdown.js", type: "application/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
   ["/manifest.json", { file: "manifest.json", type: "application/manifest+json; charset=utf-8" }],
   ["/icon.svg", { file: "icon.svg", type: "image/svg+xml" }],
+]);
+
+const VENDOR_MIME_MAP = new Map([
+  [".js", "application/javascript; charset=utf-8"],
+  [".css", "text/css; charset=utf-8"],
+  [".woff2", "font/woff2"],
 ]);
 
 const BASE_HEADERS = {
@@ -122,6 +130,7 @@ export function startAgyWeb(options = {}) {
   const port = options.port ?? DEFAULT_PORT;
   const cwd = path.resolve(options.cwd || process.cwd());
   const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+  const extraRoots = Array.isArray(options.extraRoots) ? options.extraRoots : [];
   const publicDir = options.publicDir || path.join(import.meta.dir, "public");
   const auth = createAuthHelper({
     username: options.username ?? "",
@@ -182,7 +191,7 @@ export function startAgyWeb(options = {}) {
 
       if (pathname.startsWith("/api/")) {
         try {
-          return await handleApi(req, url, bridge, cwd, brainRoot, authResult.setCookie);
+          return await handleApi(req, url, bridge, { cwd, brainRoot, extraRoots }, authResult.setCookie);
         } catch (err) {
           const status = Number.isInteger(err?.status) ? err.status : 500;
           return jsonResponse({ error: err?.message || "服务内部错误" }, { status, setCookie: authResult.setCookie });
@@ -194,6 +203,34 @@ export function startAgyWeb(options = {}) {
           status: 405,
           headers: { ...BASE_HEADERS, Allow: "GET, HEAD" },
         });
+      }
+
+      if (pathname.startsWith("/vendor/")) {
+        const rel = pathname.slice("/vendor/".length);
+        if (!rel || rel.includes("..") || rel.includes("\\") || !/^[\w./-]+$/.test(rel)) {
+          return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+        }
+        const ext = path.extname(rel).toLowerCase();
+        const mime = VENDOR_MIME_MAP.get(ext);
+        if (!mime) {
+          return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+        }
+        const vendorRoot = path.resolve(publicDir, "vendor");
+        const target = path.resolve(vendorRoot, rel);
+        if (!target.startsWith(`${vendorRoot}${path.sep}`)) {
+          return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+        }
+        const file = Bun.file(target);
+        if (!(await file.exists())) {
+          return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
+        }
+        const headers = {
+          ...BASE_HEADERS,
+          "Content-Type": mime,
+          "Cache-Control": "private, max-age=86400",
+        };
+        if (authResult.setCookie) headers["Set-Cookie"] = authResult.setCookie;
+        return new Response(file, { headers });
       }
 
       const entry = STATIC_FILES.get(pathname);
@@ -272,9 +309,73 @@ export function startAgyWeb(options = {}) {
   };
 }
 
-async function handleApi(req, url, bridge, defaultCwd, brainRoot, setCookie) {
+async function handleApi(req, url, bridge, fileContext, setCookie) {
+  const { cwd: defaultCwd, brainRoot, extraRoots = [] } = fileContext;
   const { pathname } = url;
   const method = req.method;
+
+  if (pathname === "/api/files/list" && method === "GET") {
+    const rawPath = url.searchParams.get("path") || "";
+    const basePath = url.searchParams.get("base") || "";
+    const showHidden = url.searchParams.get("showHidden") === "1" || url.searchParams.get("showHidden") === "true";
+    const listing = await listLocalDirectory(rawPath, {
+      cwd: defaultCwd,
+      brainRoot,
+      extraRoots,
+      basePath,
+      showHidden,
+    });
+    return jsonResponse(listing, { setCookie });
+  }
+
+  if (pathname === "/api/files/read" && method === "GET") {
+    const rawPath = url.searchParams.get("path") || "";
+    const basePath = url.searchParams.get("base") || "";
+    if (!rawPath.trim()) {
+      const err = new Error("缺少 path 参数。");
+      err.status = 400;
+      throw err;
+    }
+    const payload = await readLocalFile(rawPath, {
+      cwd: defaultCwd,
+      brainRoot,
+      extraRoots,
+      basePath,
+    });
+    return jsonResponse(payload, { setCookie });
+  }
+
+  if (pathname === "/api/files/raw" && (method === "GET" || method === "HEAD")) {
+    const rawPath = url.searchParams.get("path") || "";
+    const basePath = url.searchParams.get("base") || "";
+    const download = url.searchParams.get("download") === "1";
+    if (!rawPath.trim()) {
+      const err = new Error("缺少 path 参数。");
+      err.status = 400;
+      throw err;
+    }
+    const info = await openRawLocalFile(rawPath, {
+      cwd: defaultCwd,
+      brainRoot,
+      extraRoots,
+      basePath,
+    });
+    const file = Bun.file(info.realPath);
+    const headers = {
+      ...BASE_HEADERS,
+      "Content-Type": info.mimeType,
+      "Cache-Control": "private, no-cache",
+    };
+    if (info.sandboxInline) {
+      headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
+    }
+    if (download) {
+      const asciiFallback = info.name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+      headers["Content-Disposition"] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(info.name)}`;
+    }
+    if (setCookie) headers["Set-Cookie"] = setCookie;
+    return new Response(file, { headers });
+  }
 
   const mediaMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/media\/([^/]+)$/);
   if (mediaMatch && (method === "GET" || method === "HEAD")) {

@@ -1,3 +1,5 @@
+import { escapeHtml, highlightCodeLines, renderMarkdown } from "./markdown.js";
+
 const state = {
   sessions: [],
   currentSessionId: null,
@@ -15,6 +17,27 @@ const state = {
   attachments: [],
   sending: false,
   autoScroll: true,
+  defaultCwd: "",
+  fileBrowser: {
+    open: false,
+    mobileView: "dir",
+    dirPath: "",
+    dirData: null,
+    dirLoading: false,
+    dirError: "",
+    showHidden: false,
+    filter: "",
+    filePath: "",
+    fileData: null,
+    fileLoading: false,
+    fileError: "",
+    viewMode: "preview",
+    wrapLines: localStorage.getItem("agy_web_file_wrap") === "1" || window.innerWidth <= 840,
+    lineStart: null,
+    lineEnd: null,
+    roots: [],
+    requestSeq: 0,
+  },
 };
 
 const el = {
@@ -26,6 +49,7 @@ const el = {
   themeColorMeta: document.getElementById("theme-color-meta"),
   wsDot: document.getElementById("ws-dot"),
   newChatBtn: document.getElementById("new-chat-btn"),
+  filesBtn: document.getElementById("files-btn"),
   forkBtn: document.getElementById("fork-btn"),
   reloadBtn: document.getElementById("reload-btn"),
   sessionList: document.getElementById("session-list"),
@@ -33,6 +57,7 @@ const el = {
   sidebarQuotaSummary: document.getElementById("sidebar-quota-summary"),
   sidebarQuotaFill: document.getElementById("sidebar-quota-fill"),
   workspacePath: document.getElementById("workspace-path"),
+  workspacePathText: document.getElementById("workspace-path-text"),
   agentVersion: document.getElementById("agent-version"),
   sessionTitle: document.getElementById("session-title"),
   configPill: document.getElementById("config-pill"),
@@ -62,6 +87,36 @@ const el = {
   quotaSheetBody: document.getElementById("quota-sheet-body"),
   closeQuotaBtn: document.getElementById("close-quota-btn"),
   refreshQuotaBtn: document.getElementById("refresh-quota-btn"),
+  fileModalBackdrop: document.getElementById("file-modal-backdrop"),
+  fileModal: document.getElementById("file-modal"),
+  fileBackBtn: document.getElementById("file-back-btn"),
+  fileBreadcrumbs: document.getElementById("file-breadcrumbs"),
+  fileRootTabs: document.getElementById("file-root-tabs"),
+  fileRefreshBtn: document.getElementById("file-refresh-btn"),
+  closeFileModalBtn: document.getElementById("close-file-modal-btn"),
+  fileBrowserPane: document.getElementById("file-browser-pane"),
+  fileFilterInput: document.getElementById("file-filter-input"),
+  fileHiddenToggle: document.getElementById("file-hidden-toggle"),
+  fileDirList: document.getElementById("file-dir-list"),
+  fileViewerPane: document.getElementById("file-viewer-pane"),
+  fileViewerToolbar: document.getElementById("file-viewer-toolbar"),
+  fileViewerName: document.getElementById("file-viewer-name"),
+  fileViewerInfo: document.getElementById("file-viewer-info"),
+  fileLineJumpBtn: document.getElementById("file-line-jump-btn"),
+  fileModeSwitch: document.getElementById("file-mode-switch"),
+  fileModePreviewBtn: document.getElementById("file-mode-preview-btn"),
+  fileModeSourceBtn: document.getElementById("file-mode-source-btn"),
+  fileWrapBtn: document.getElementById("file-wrap-btn"),
+  fileCopyPathBtn: document.getElementById("file-copy-path-btn"),
+  fileCopyContentBtn: document.getElementById("file-copy-content-btn"),
+  fileDownloadBtn: document.getElementById("file-download-btn"),
+  fileViewerContent: document.getElementById("file-viewer-content"),
+  lightboxBackdrop: document.getElementById("lightbox-backdrop"),
+  lightboxModal: document.getElementById("lightbox-modal"),
+  lightboxCaption: document.getElementById("lightbox-caption"),
+  lightboxDownload: document.getElementById("lightbox-download"),
+  closeLightboxBtn: document.getElementById("close-lightbox-btn"),
+  lightboxImg: document.getElementById("lightbox-img"),
   confirmBackdrop: document.getElementById("confirm-backdrop"),
   confirmModal: document.getElementById("confirm-modal"),
   confirmTitle: document.getElementById("confirm-title"),
@@ -71,179 +126,6 @@ const el = {
   confirmOkBtn: document.getElementById("confirm-ok-btn"),
   toastContainer: document.getElementById("toast-container"),
 };
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function renderInline(text) {
-  let out = escapeHtml(text);
-  const codeSpans = [];
-  out = out.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => {
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
-  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-  out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSpans[Number(i)]);
-  return out;
-}
-
-function renderMarkdown(raw) {
-  const src = String(raw || "").replace(/\r\n/g, "\n");
-  const lines = src.split("\n");
-  const html = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Fenced code block
-    const fence = line.match(/^```([\w.+-]*)\s*$/);
-    if (fence) {
-      const lang = fence[1] || "text";
-      const buf = [];
-      i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        buf.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++;
-      const rawCode = buf.join("\n");
-      html.push(
-        `<div class="code-block"><div class="code-header"><span>${escapeHtml(lang)}</span>` +
-          `<button class="copy-code-btn" type="button" data-copy="${escapeHtml(rawCode)}">复制</button></div>` +
-          `<pre><code>${escapeHtml(rawCode)}</code></pre></div>`,
-      );
-      continue;
-    }
-
-    // Blank line
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    // Heading
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      const lvl = heading[1].length;
-      html.push(`<h${lvl}>${renderInline(heading[2])}</h${lvl}>`);
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line.trim())) {
-      html.push("<hr>");
-      i++;
-      continue;
-    }
-
-    // Blockquote
-    if (line.startsWith(">")) {
-      const quoteLines = [];
-      while (i < lines.length && lines[i].startsWith(">")) {
-        quoteLines.push(lines[i].replace(/^>\s?/, ""));
-        i++;
-      }
-      html.push(`<blockquote>${renderInline(quoteLines.join("\n")).replace(/\n/g, "<br>")}</blockquote>`);
-      continue;
-    }
-
-    // Table
-    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      const splitRow = (r) =>
-        r
-          .trim()
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const headers = splitRow(line);
-      i += 2;
-      const rows = [];
-      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
-        rows.push(splitRow(lines[i]));
-        i++;
-      }
-      const th = headers.map((h) => `<th>${renderInline(h)}</th>`).join("");
-      const tb = rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("");
-      html.push(`<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table>`);
-      continue;
-    }
-
-    // Unordered list (including GFM task lists: - [ ] / - [x])
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const items = [];
-      let hasTask = false;
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        const rawItem = lines[i].replace(/^\s*[-*+]\s+/, "");
-        const taskMatch = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
-        if (taskMatch) {
-          hasTask = true;
-          items.push({ task: true, checked: taskMatch[1].toLowerCase() === "x", text: taskMatch[2] });
-        } else {
-          items.push({ task: false, text: rawItem });
-        }
-        i++;
-      }
-      const liHtml = items
-        .map((it) => {
-          if (it.task) {
-            return (
-              `<li class="task-item${it.checked ? " done" : ""}">` +
-              `<span class="task-box${it.checked ? " checked" : ""}" aria-hidden="true">${it.checked ? "✓" : ""}</span>` +
-              `<span class="task-text">${renderInline(it.text)}</span></li>`
-            );
-          }
-          return `<li>${renderInline(it.text)}</li>`;
-        })
-        .join("");
-      html.push(`<ul${hasTask ? ' class="task-list"' : ""}>${liHtml}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      html.push(`<ol>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ol>`);
-      continue;
-    }
-
-    // Paragraph
-    const para = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
-      !lines[i].startsWith(">") &&
-      !/^\s*[-*+]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      para.push(lines[i]);
-      i++;
-    }
-    html.push(`<p>${para.map(renderInline).join("<br>")}</p>`);
-  }
-
-  return html.join("");
-}
 
 function formatTime(iso) {
   if (!iso) return "";
@@ -367,6 +249,486 @@ function openQuotaSheet() {
 function closeQuotaSheet() {
   el.quotaSheetBackdrop.hidden = true;
   el.quotaSheet.hidden = true;
+}
+
+// Image Lightbox
+function openLightbox({ src, caption = "", downloadUrl = "" }) {
+  if (!src) return;
+  el.lightboxImg.src = src;
+  el.lightboxImg.alt = caption || "图片预览";
+  el.lightboxCaption.textContent = caption || "图片预览";
+  if (downloadUrl) {
+    el.lightboxDownload.href = downloadUrl;
+    el.lightboxDownload.hidden = false;
+  } else {
+    el.lightboxDownload.href = src;
+    el.lightboxDownload.hidden = !src;
+  }
+  el.lightboxBackdrop.hidden = false;
+}
+
+function closeLightbox() {
+  el.lightboxBackdrop.hidden = true;
+  el.lightboxImg.src = "";
+}
+
+// Local File Browser & Viewer
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fileEntryIconSvg(entry) {
+  if (entry.kind === "dir") {
+    return '<svg class="file-entry-icon dir" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  }
+  const ext = String(entry.ext || "").toLowerCase();
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif"].includes(ext)) {
+    return '<svg class="file-entry-icon img" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><path d="m21 16-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 19"/></svg>';
+  }
+  if ([".md", ".markdown", ".mdx", ".txt"].includes(ext)) {
+    return '<svg class="file-entry-icon doc" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>';
+  }
+  return '<svg class="file-entry-icon file" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
+}
+
+function updateFileModalViewClass() {
+  const fb = state.fileBrowser;
+  el.fileModal.dataset.mobileView = fb.mobileView;
+  el.fileBackBtn.hidden = fb.mobileView !== "file";
+}
+
+function openFileModalShell() {
+  state.fileBrowser.open = true;
+  el.fileModalBackdrop.hidden = false;
+  el.fileModal.hidden = false;
+  updateFileModalViewClass();
+}
+
+function closeFileModal() {
+  state.fileBrowser.open = false;
+  el.fileModalBackdrop.hidden = true;
+  el.fileModal.hidden = true;
+}
+
+function renderFileRootTabs() {
+  const fb = state.fileBrowser;
+  const roots = fb.roots || [];
+  el.fileRootTabs.innerHTML = "";
+  if (roots.length <= 1) return;
+  const activeRootId = fb.mobileView === "file" && fb.fileData?.rootId
+    ? fb.fileData.rootId
+    : fb.dirData?.rootId || fb.fileData?.rootId || "";
+  for (const r of roots) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `file-root-tab${r.id === activeRootId ? " active" : ""}`;
+    btn.textContent = r.label;
+    btn.title = r.path;
+    btn.addEventListener("click", () => {
+      fb.filter = "";
+      el.fileFilterInput.value = "";
+      fb.mobileView = "dir";
+      updateFileModalViewClass();
+      loadFileDirectory(r.path);
+    });
+    el.fileRootTabs.appendChild(btn);
+  }
+}
+
+function renderFileBreadcrumbs() {
+  const fb = state.fileBrowser;
+  const source = fb.mobileView === "file" && fb.fileData?.breadcrumbs?.length
+    ? fb.fileData
+    : fb.dirData || fb.fileData;
+  const crumbs = source?.breadcrumbs || [];
+  el.fileBreadcrumbs.innerHTML = "";
+  if (!crumbs.length) {
+    const span = document.createElement("span");
+    span.className = "file-crumb current";
+    span.textContent = "本地文件";
+    el.fileBreadcrumbs.appendChild(span);
+    return;
+  }
+  crumbs.forEach((crumb, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "file-crumb-sep";
+      sep.textContent = "/";
+      el.fileBreadcrumbs.appendChild(sep);
+    }
+    const isLast = idx === crumbs.length - 1;
+    const isCurrentFile = isLast && fb.mobileView === "file" && fb.fileData && crumb.path === fb.fileData.path;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `file-crumb${isLast ? " current" : ""}`;
+    btn.textContent = crumb.name;
+    btn.title = crumb.path;
+    if (!isCurrentFile) {
+      btn.addEventListener("click", () => {
+        fb.filter = "";
+        el.fileFilterInput.value = "";
+        fb.mobileView = "dir";
+        updateFileModalViewClass();
+        loadFileDirectory(crumb.path);
+      });
+    }
+    el.fileBreadcrumbs.appendChild(btn);
+  });
+  el.fileBreadcrumbs.scrollLeft = el.fileBreadcrumbs.scrollWidth;
+}
+
+function renderFileDirectory() {
+  const fb = state.fileBrowser;
+  el.fileHiddenToggle.classList.toggle("active", fb.showHidden);
+  const hiddenCount = fb.dirData?.hiddenCount || 0;
+  el.fileHiddenToggle.textContent = hiddenCount > 0 && !fb.showHidden ? `隐藏 (${hiddenCount})` : "隐藏";
+  el.fileDirList.innerHTML = "";
+
+  if (fb.dirLoading && !fb.dirData) {
+    el.fileDirList.innerHTML = '<div class="file-empty-hint"><span class="spinner"></span><span>正在读取目录…</span></div>';
+    return;
+  }
+  if (fb.dirError) {
+    const err = document.createElement("div");
+    err.className = "file-error-box";
+    err.textContent = fb.dirError;
+    el.fileDirList.appendChild(err);
+    return;
+  }
+  const data = fb.dirData;
+  if (!data) {
+    el.fileDirList.innerHTML = '<div class="file-empty-hint">暂无目录数据</div>';
+    return;
+  }
+
+  if (data.parentPath) {
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "file-dir-entry parent";
+    upBtn.innerHTML =
+      '<svg class="file-entry-icon dir" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>' +
+      '<span class="file-entry-name">..</span>' +
+      '<span class="file-entry-meta">上级目录</span>';
+    upBtn.addEventListener("click", () => {
+      fb.filter = "";
+      el.fileFilterInput.value = "";
+      loadFileDirectory(data.parentPath);
+    });
+    el.fileDirList.appendChild(upBtn);
+  }
+
+  const q = fb.filter.trim().toLowerCase();
+  const entries = (data.entries || []).filter((entry) => !q || entry.name.toLowerCase().includes(q));
+
+  if (!entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "file-empty-hint";
+    empty.textContent = q ? "没有匹配的文件或目录" : "空目录";
+    el.fileDirList.appendChild(empty);
+    return;
+  }
+
+  for (const entry of entries) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = entry.kind === "file" && fb.filePath === entry.path;
+    btn.className = `file-dir-entry${isActive ? " active" : ""}${entry.hidden ? " is-hidden-item" : ""}`;
+    btn.setAttribute("role", "listitem");
+    btn.title = entry.path;
+    const meta = entry.kind === "dir" ? "目录" : formatFileSize(entry.size);
+    btn.innerHTML =
+      fileEntryIconSvg(entry) +
+      `<span class="file-entry-name">${escapeHtml(entry.name)}</span>` +
+      `<span class="file-entry-meta">${escapeHtml(meta)}</span>`;
+    btn.addEventListener("click", () => {
+      if (entry.kind === "dir") {
+        fb.filter = "";
+        el.fileFilterInput.value = "";
+        loadFileDirectory(entry.path);
+      } else {
+        openLocalFile(entry.path, { syncDir: false });
+      }
+    });
+    el.fileDirList.appendChild(btn);
+  }
+
+  if (data.truncated) {
+    const note = document.createElement("div");
+    note.className = "file-list-footnote";
+    note.textContent = `目录共 ${data.totalCount} 项，已显示前 ${data.entries.length} 项`;
+    el.fileDirList.appendChild(note);
+  }
+}
+
+function scrollToHighlightedLine() {
+  const fb = state.fileBrowser;
+  if (!fb.lineStart) return;
+  const target = el.fileViewerContent.querySelector(`[data-line="${fb.lineStart}"]`);
+  if (target) {
+    requestAnimationFrame(() => {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  }
+}
+
+function renderCodeLines(content, language, { lineStart = null, lineEnd = null, wrapLines = false } = {}) {
+  const highlightedLines = highlightCodeLines(content, language);
+  const table = document.createElement("div");
+  table.className = `code-viewer${wrapLines ? " wrap" : ""}`;
+
+  const frag = document.createDocumentFragment();
+  for (let idx = 0; idx < highlightedLines.length; idx++) {
+    const lineNo = idx + 1;
+    const isHit = lineStart && lineNo >= lineStart && lineNo <= (lineEnd || lineStart);
+    const row = document.createElement("div");
+    row.className = `code-line${isHit ? " highlight" : ""}`;
+    row.dataset.line = String(lineNo);
+
+    const numBtn = document.createElement("button");
+    numBtn.type = "button";
+    numBtn.className = "code-line-no";
+    numBtn.textContent = String(lineNo);
+    numBtn.title = `复制第 ${lineNo} 行路径引用`;
+    numBtn.dataset.copyLine = String(lineNo);
+
+    const codeCell = document.createElement("span");
+    codeCell.className = "code-line-text hljs";
+    codeCell.innerHTML = highlightedLines[idx];
+
+    row.appendChild(numBtn);
+    row.appendChild(codeCell);
+    frag.appendChild(row);
+  }
+  table.appendChild(frag);
+  return table;
+}
+
+function renderFileViewer() {
+  const fb = state.fileBrowser;
+  updateFileModalViewClass();
+  renderFileRootTabs();
+  renderFileBreadcrumbs();
+
+  el.fileWrapBtn.classList.toggle("active", fb.wrapLines);
+
+  if (fb.fileLoading) {
+    el.fileViewerToolbar.hidden = true;
+    el.fileViewerContent.innerHTML = '<div class="file-empty-hint"><span class="spinner"></span><span>正在加载文件内容…</span></div>';
+    return;
+  }
+
+  if (fb.fileError) {
+    el.fileViewerToolbar.hidden = true;
+    el.fileViewerContent.innerHTML = "";
+    const box = document.createElement("div");
+    box.className = "file-error-box";
+    box.textContent = fb.fileError;
+    el.fileViewerContent.appendChild(box);
+    return;
+  }
+
+  const data = fb.fileData;
+  if (!data) {
+    el.fileViewerToolbar.hidden = true;
+    el.fileViewerContent.innerHTML =
+      '<div class="file-empty-hint">' +
+      "<span>从左侧选择一个文件预览，或直接点击对话里的本地文件链接。</span>" +
+      "</div>";
+    return;
+  }
+
+  el.fileViewerToolbar.hidden = false;
+  el.fileViewerName.textContent = data.name;
+  el.fileViewerName.title = data.path;
+
+  const infoParts = [];
+  if (Number.isFinite(data.size)) infoParts.push(formatFileSize(data.size));
+  if (Number.isFinite(data.lineCount)) infoParts.push(`${data.lineCount} 行`);
+  if (data.language && data.language !== "text") infoParts.push(data.language);
+  el.fileViewerInfo.textContent = infoParts.join(" · ");
+
+  if (fb.lineStart) {
+    const label = fb.lineEnd && fb.lineEnd !== fb.lineStart ? `L${fb.lineStart}–${fb.lineEnd}` : `L${fb.lineStart}`;
+    el.fileLineJumpBtn.textContent = label;
+    el.fileLineJumpBtn.hidden = false;
+  } else {
+    el.fileLineJumpBtn.hidden = true;
+  }
+
+  const supportsToggle = Boolean(data.isMarkdown || data.kind === "svg");
+  el.fileModeSwitch.hidden = !supportsToggle;
+  if (supportsToggle) {
+    el.fileModePreviewBtn.classList.toggle("active", fb.viewMode === "preview");
+    el.fileModeSourceBtn.classList.toggle("active", fb.viewMode === "source");
+  }
+
+  const isSourceShowing = data.kind === "text"
+    ? (!data.isMarkdown || fb.viewMode === "source")
+    : (data.kind === "svg" && fb.viewMode === "source");
+  el.fileWrapBtn.hidden = !isSourceShowing;
+  el.fileCopyContentBtn.hidden = typeof data.content !== "string";
+  el.fileDownloadBtn.href = data.downloadUrl || data.rawUrl || "#";
+  el.fileDownloadBtn.setAttribute("download", data.name || "");
+
+  el.fileViewerContent.innerHTML = "";
+
+  if (data.truncated) {
+    const banner = document.createElement("div");
+    banner.className = "file-truncated-banner";
+    banner.textContent = `文件较大（${formatFileSize(data.size)}），当前仅预览前 ${formatFileSize(data.maxTextBytes || 512 * 1024)}，可点击右上角下载完整原文件。`;
+    el.fileViewerContent.appendChild(banner);
+  }
+
+  if (data.kind === "image" || (data.kind === "svg" && fb.viewMode === "preview")) {
+    const stage = document.createElement("div");
+    stage.className = "file-image-stage";
+    const img = document.createElement("img");
+    img.src = data.rawUrl;
+    img.alt = data.name;
+    img.title = "点击全屏放大";
+    img.addEventListener("click", () => {
+      openLightbox({ src: data.rawUrl, caption: data.displayPath || data.name, downloadUrl: data.downloadUrl });
+    });
+    stage.appendChild(img);
+    el.fileViewerContent.appendChild(stage);
+    return;
+  }
+
+  if (data.kind === "pdf") {
+    const box = document.createElement("div");
+    box.className = "file-binary-card";
+    box.innerHTML =
+      `<div class="file-binary-title">PDF 文档：${escapeHtml(data.name)}</div>` +
+      `<div class="file-binary-meta">${escapeHtml(formatFileSize(data.size))}</div>` +
+      `<div class="file-binary-actions">` +
+      `<a class="primary-btn" href="${escapeHtml(data.rawUrl)}" target="_blank" rel="noopener noreferrer">新标签查看 PDF</a>` +
+      `<a class="secondary-btn" href="${escapeHtml(data.downloadUrl)}" download="${escapeHtml(data.name)}">下载文件</a>` +
+      `</div>`;
+    el.fileViewerContent.appendChild(box);
+    return;
+  }
+
+  if (data.kind === "binary") {
+    const box = document.createElement("div");
+    box.className = "file-binary-card";
+    box.innerHTML =
+      `<div class="file-binary-title">二进制文件不支持文本预览</div>` +
+      `<div class="file-binary-meta">${escapeHtml(data.displayPath || data.name)} · ${escapeHtml(formatFileSize(data.size))}</div>` +
+      `<div class="file-binary-actions">` +
+      `<a class="primary-btn" href="${escapeHtml(data.downloadUrl)}" download="${escapeHtml(data.name)}">下载文件</a>` +
+      `</div>`;
+    el.fileViewerContent.appendChild(box);
+    return;
+  }
+
+  if (data.isMarkdown && fb.viewMode === "preview") {
+    const article = document.createElement("article");
+    article.className = "file-md-preview md";
+    article.innerHTML = renderMarkdown(data.content || "", { basePath: data.parentPath || data.path });
+    el.fileViewerContent.appendChild(article);
+    return;
+  }
+
+  const codeViewer = renderCodeLines(data.content || "", data.language || "text", {
+    lineStart: fb.lineStart,
+    lineEnd: fb.lineEnd,
+    wrapLines: fb.wrapLines,
+  });
+  el.fileViewerContent.appendChild(codeViewer);
+  scrollToHighlightedLine();
+}
+
+async function loadFileDirectory(dirPath = "") {
+  const fb = state.fileBrowser;
+  fb.dirLoading = true;
+  fb.dirError = "";
+  renderFileDirectory();
+  try {
+    const qs = new URLSearchParams();
+    if (dirPath) qs.set("path", dirPath);
+    if (fb.showHidden) qs.set("showHidden", "1");
+    const data = await api(`/api/files/list?${qs.toString()}`);
+    fb.dirPath = data.path;
+    fb.dirData = data;
+    if (Array.isArray(data.roots) && data.roots.length) fb.roots = data.roots;
+  } catch (err) {
+    fb.dirError = err.message || "无法读取目录";
+  } finally {
+    fb.dirLoading = false;
+    renderFileDirectory();
+    renderFileRootTabs();
+    renderFileBreadcrumbs();
+  }
+}
+
+async function openFileBrowser({ dirPath = "" } = {}) {
+  const fb = state.fileBrowser;
+  fb.mobileView = "dir";
+  openFileModalShell();
+  const targetDir = dirPath || fb.dirPath || state.snapshot?.cwd || state.defaultCwd || "";
+  await loadFileDirectory(targetDir);
+  renderFileViewer();
+}
+
+async function openLocalFile(filePath, { lineStart = null, lineEnd = null, basePath = "", syncDir = true } = {}) {
+  if (!filePath) return;
+  const fb = state.fileBrowser;
+  const seq = ++fb.requestSeq;
+  fb.mobileView = "file";
+  fb.filePath = filePath;
+  fb.fileLoading = true;
+  fb.fileError = "";
+  fb.lineStart = Number.isInteger(lineStart) && lineStart > 0 ? lineStart : null;
+  fb.lineEnd = Number.isInteger(lineEnd) && lineEnd >= (fb.lineStart || 1) ? lineEnd : fb.lineStart;
+  openFileModalShell();
+  renderFileViewer();
+
+  try {
+    const qs = new URLSearchParams({ path: filePath });
+    if (basePath) qs.set("base", basePath);
+    const data = await api(`/api/files/read?${qs.toString()}`);
+    if (seq !== fb.requestSeq) return;
+
+    if (data.kind === "directory") {
+      fb.fileLoading = false;
+      fb.fileData = null;
+      fb.filePath = "";
+      fb.mobileView = "dir";
+      updateFileModalViewClass();
+      await loadFileDirectory(data.path);
+      renderFileViewer();
+      return;
+    }
+
+    fb.filePath = data.path;
+    fb.fileData = data;
+    if (Array.isArray(data.roots) && data.roots.length) fb.roots = data.roots;
+
+    // Default to source view when jumping to a specific line range; otherwise preview Markdown/SVG.
+    if (data.isMarkdown || data.kind === "svg") {
+      fb.viewMode = fb.lineStart ? "source" : "preview";
+    } else {
+      fb.viewMode = "source";
+    }
+    fb.fileLoading = false;
+    renderFileViewer();
+
+    if (syncDir && data.parentPath && fb.dirPath !== data.parentPath) {
+      loadFileDirectory(data.parentPath);
+    } else {
+      renderFileDirectory();
+    }
+  } catch (err) {
+    if (seq !== fb.requestSeq) return;
+    fb.fileLoading = false;
+    fb.fileData = null;
+    fb.fileError = err.message || "无法读取文件";
+    renderFileViewer();
+  }
 }
 
 let activeConfirmResolver = null;
@@ -1063,6 +1425,8 @@ function describeToolCall(item) {
     if (!meta && (args?.StartLine || args?.EndLine)) {
       meta = `L${args.StartLine || 1}–${args.EndLine || "EOF"}`;
     }
+    const startLine = Number.isInteger(args?.StartLine) ? args.StartLine : null;
+    const endLine = Number.isInteger(args?.EndLine) ? args.EndLine : startLine;
     return {
       mode: "read",
       badge: "读取",
@@ -1072,6 +1436,8 @@ function describeToolCall(item) {
       tooltip: rawPath || short,
       metaHtml: meta ? `<span class="tool-meta-pill">${escapeHtml(meta)}</span>` : "",
       rawPath,
+      startLine,
+      endLine,
     };
   }
 
@@ -1240,13 +1606,19 @@ function makeCopyBtn(rawText) {
   return btn;
 }
 
-function makeFileBar(rawPath, pills = [], copyText = null) {
+function makeFileBar(rawPath, pills = [], copyText = null, { startLine = null, endLine = null } = {}) {
   const bar = document.createElement("div");
   bar.className = "tool-file-bar";
-  const pathEl = document.createElement("span");
-  pathEl.className = "tool-file-path";
+  const pathEl = document.createElement("button");
+  pathEl.type = "button";
+  pathEl.className = `tool-file-path${rawPath ? " clickable" : ""}`;
   pathEl.textContent = shortenPath(rawPath) || rawPath || "";
-  pathEl.title = rawPath || "";
+  pathEl.title = rawPath ? `点击预览文件：${rawPath}` : "";
+  if (rawPath) {
+    pathEl.dataset.filePath = rawPath;
+    if (startLine) pathEl.dataset.lineStart = String(startLine);
+    if (endLine) pathEl.dataset.lineEnd = String(endLine);
+  }
   bar.appendChild(pathEl);
 
   const right = document.createElement("div");
@@ -1257,6 +1629,16 @@ function makeFileBar(rawPath, pills = [], copyText = null) {
     pill.className = `tool-meta-pill${p.cls ? ` ${p.cls}` : ""}`;
     pill.textContent = p.text;
     right.appendChild(pill);
+  }
+  if (rawPath) {
+    const viewBtn = document.createElement("button");
+    viewBtn.type = "button";
+    viewBtn.className = "copy-code-btn tool-open-file-btn";
+    viewBtn.textContent = "查看";
+    viewBtn.dataset.filePath = rawPath;
+    if (startLine) viewBtn.dataset.lineStart = String(startLine);
+    if (endLine) viewBtn.dataset.lineEnd = String(endLine);
+    right.appendChild(viewBtn);
   }
   if (typeof copyText === "string" && copyText.length > 0) {
     right.appendChild(makeCopyBtn(copyText));
@@ -1339,7 +1721,12 @@ function renderToolBody(body, item, info) {
   if (info.mode === "read") {
     const parsed = parseReadOutput(item.output);
     const pills = parsed.header ? [{ text: parsed.header }] : [];
-    body.appendChild(makeFileBar(info.rawPath, pills, parsed.body || null));
+    body.appendChild(
+      makeFileBar(info.rawPath, pills, parsed.body || null, {
+        startLine: info.startLine,
+        endLine: info.endLine,
+      }),
+    );
     if (parsed.body) {
       const pre = document.createElement("pre");
       pre.className = `tool-pre tool-code-pre${isError ? " error" : ""}`;
@@ -1598,6 +1985,8 @@ function updateItemElement(wrap, item) {
         const imageEl = document.createElement("img");
         imageEl.src = img.url ? img.url : `data:${img.mimeType || "image/png"};base64,${img.data}`;
         imageEl.alt = "attachment";
+        imageEl.className = "clickable";
+        imageEl.title = "点击查看大图";
         imageEl.loading = "lazy";
         strip.appendChild(imageEl);
       }
@@ -1630,7 +2019,8 @@ function updateItemElement(wrap, item) {
     body.innerHTML = renderMarkdown(item.text || "");
 
     const label = formatMessageTime(item.timestamp);
-    if (label) {
+    const showCopy = !item.streaming && Boolean((item.text || "").trim());
+    if (label || showCopy) {
       let meta = wrap.querySelector(".msg-assistant-meta");
       if (!meta) {
         meta = document.createElement("div");
@@ -1638,13 +2028,31 @@ function updateItemElement(wrap, item) {
         wrap.appendChild(meta);
       }
       let t = meta.querySelector("time.msg-time");
-      if (!t) {
-        t = buildTimeEl(item.timestamp, "msg-time");
-        if (t) meta.appendChild(t);
-      } else {
-        t.dateTime = item.timestamp;
-        t.title = formatFullTime(item.timestamp);
-        t.textContent = label;
+      if (label) {
+        if (!t) {
+          t = buildTimeEl(item.timestamp, "msg-time");
+          if (t) meta.prepend(t);
+        } else {
+          t.dateTime = item.timestamp;
+          t.title = formatFullTime(item.timestamp);
+          t.textContent = label;
+        }
+      }
+      let copyBtn = meta.querySelector(".copy-msg-btn");
+      if (showCopy) {
+        if (!copyBtn) {
+          copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "msg-action-btn copy-msg-btn";
+          copyBtn.title = "复制整条回复内容";
+          copyBtn.innerHTML =
+            '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' +
+            "<span>复制</span>";
+          meta.appendChild(copyBtn);
+        }
+        copyBtn.dataset.copy = item.text || "";
+      } else if (copyBtn) {
+        copyBtn.remove();
       }
     }
     return;
@@ -1850,7 +2258,11 @@ function scrollToBottom(force = false) {
 async function refreshSessions() {
   const data = await api("/api/sessions");
   state.sessions = data.sessions || [];
-  if (data.cwd) el.workspacePath.textContent = data.cwd;
+  if (data.cwd) {
+    state.defaultCwd = data.cwd;
+    el.workspacePathText.textContent = data.cwd;
+    el.workspacePath.title = `浏览本地文件：${data.cwd}`;
+  }
   if (data.agentInfo) {
     el.agentVersion.textContent = `${data.agentInfo.name || "ACP"} v${data.agentInfo.version || ""}`;
   }
@@ -2594,6 +3006,11 @@ el.themeToggle.addEventListener("click", () => {
   applyTheme(next);
 });
 el.newChatBtn.addEventListener("click", createNewSession);
+el.filesBtn.addEventListener("click", () => openFileBrowser());
+el.workspacePath.addEventListener("click", () => {
+  closeDrawer();
+  openFileBrowser({ dirPath: state.snapshot?.cwd || state.defaultCwd || "" });
+});
 el.forkBtn.addEventListener("click", forkCurrentSession);
 el.reloadBtn.addEventListener("click", () => {
   if (state.currentSessionId) {
@@ -2612,12 +3029,146 @@ el.sidebarQuotaBtn.addEventListener("click", () => {
 el.closeQuotaBtn.addEventListener("click", closeQuotaSheet);
 el.quotaSheetBackdrop.addEventListener("click", closeQuotaSheet);
 el.refreshQuotaBtn.addEventListener("click", () => fetchQuota({ force: true, silent: false }));
+
+// File browser & viewer wiring
+el.closeFileModalBtn.addEventListener("click", closeFileModal);
+el.fileModalBackdrop.addEventListener("click", closeFileModal);
+el.fileBackBtn.addEventListener("click", () => {
+  const fb = state.fileBrowser;
+  fb.mobileView = "dir";
+  updateFileModalViewClass();
+  renderFileBreadcrumbs();
+  if (!fb.dirData) {
+    loadFileDirectory(fb.fileData?.parentPath || state.snapshot?.cwd || state.defaultCwd || "");
+  }
+});
+el.fileRefreshBtn.addEventListener("click", () => {
+  const fb = state.fileBrowser;
+  if (fb.dirPath || fb.dirData) {
+    loadFileDirectory(fb.dirPath || fb.dirData?.path || "");
+  }
+  if (fb.filePath && fb.fileData) {
+    openLocalFile(fb.filePath, { lineStart: fb.lineStart, lineEnd: fb.lineEnd, syncDir: false });
+  }
+});
+el.fileFilterInput.addEventListener("input", () => {
+  state.fileBrowser.filter = el.fileFilterInput.value;
+  renderFileDirectory();
+});
+el.fileHiddenToggle.addEventListener("click", () => {
+  const fb = state.fileBrowser;
+  fb.showHidden = !fb.showHidden;
+  loadFileDirectory(fb.dirPath || fb.dirData?.path || "");
+});
+el.fileModePreviewBtn.addEventListener("click", () => {
+  state.fileBrowser.viewMode = "preview";
+  renderFileViewer();
+});
+el.fileModeSourceBtn.addEventListener("click", () => {
+  state.fileBrowser.viewMode = "source";
+  renderFileViewer();
+});
+el.fileWrapBtn.addEventListener("click", () => {
+  const fb = state.fileBrowser;
+  fb.wrapLines = !fb.wrapLines;
+  localStorage.setItem("agy_web_file_wrap", fb.wrapLines ? "1" : "0");
+  renderFileViewer();
+});
+el.fileLineJumpBtn.addEventListener("click", scrollToHighlightedLine);
+el.fileCopyPathBtn.addEventListener("click", async () => {
+  const data = state.fileBrowser.fileData;
+  if (!data?.path) return;
+  const fb = state.fileBrowser;
+  const lineSuffix = fb.lineStart
+    ? fb.lineEnd && fb.lineEnd !== fb.lineStart
+      ? `#L${fb.lineStart}-L${fb.lineEnd}`
+      : `#L${fb.lineStart}`
+    : "";
+  try {
+    await navigator.clipboard.writeText(`${data.path}${lineSuffix}`);
+    showToast("已复制文件路径");
+  } catch {
+    showToast("复制失败，请手动选中");
+  }
+});
+el.fileCopyContentBtn.addEventListener("click", async () => {
+  const content = state.fileBrowser.fileData?.content;
+  if (typeof content !== "string") return;
+  try {
+    await navigator.clipboard.writeText(content);
+    el.fileCopyContentBtn.textContent = "已复制";
+    setTimeout(() => (el.fileCopyContentBtn.textContent = "复制"), 1400);
+  } catch {
+    showToast("复制失败，请手动选中");
+  }
+});
+el.fileViewerContent.addEventListener("click", async (ev) => {
+  const copyBtn = ev.target.closest(".copy-code-btn");
+  if (copyBtn) {
+    try {
+      await navigator.clipboard.writeText(copyBtn.dataset.copy || "");
+      copyBtn.textContent = "已复制";
+      setTimeout(() => (copyBtn.textContent = "复制"), 1400);
+    } catch {
+      showToast("复制失败，请手动选中");
+    }
+    return;
+  }
+
+  const lineBtn = ev.target.closest(".code-line-no");
+  if (lineBtn && state.fileBrowser.fileData?.path) {
+    const ln = Number(lineBtn.dataset.copyLine);
+    if (Number.isInteger(ln) && ln > 0) {
+      state.fileBrowser.lineStart = ln;
+      state.fileBrowser.lineEnd = ln;
+      renderFileViewer();
+      try {
+        await navigator.clipboard.writeText(`${state.fileBrowser.fileData.path}#L${ln}`);
+        showToast(`已复制第 ${ln} 行路径`);
+      } catch {
+        // Ignore clipboard denial on non-HTTPS LAN origins; highlighting still works.
+      }
+    }
+    return;
+  }
+
+  const fileLink = ev.target.closest("a.md-file-link");
+  if (fileLink && fileLink.dataset.filePath) {
+    ev.preventDefault();
+    const start = fileLink.dataset.lineStart ? Number(fileLink.dataset.lineStart) : null;
+    const end = fileLink.dataset.lineEnd ? Number(fileLink.dataset.lineEnd) : start;
+    openLocalFile(fileLink.dataset.filePath, {
+      lineStart: start,
+      lineEnd: end,
+      basePath: fileLink.dataset.fileBase || state.fileBrowser.fileData?.parentPath || "",
+    });
+    return;
+  }
+
+  const img = ev.target.closest("img.md-inline-img");
+  if (img) {
+    openLightbox({
+      src: img.currentSrc || img.src,
+      caption: img.alt || img.dataset.filePath || "图片预览",
+      downloadUrl: img.dataset.filePath ? `/api/files/raw?path=${encodeURIComponent(img.dataset.filePath)}&download=1` : img.src,
+    });
+  }
+});
+
+// Lightbox wiring
+el.closeLightboxBtn.addEventListener("click", closeLightbox);
+el.lightboxBackdrop.addEventListener("click", (ev) => {
+  if (ev.target === el.lightboxBackdrop) closeLightbox();
+});
+
 el.confirmCancelBtn.addEventListener("click", () => closeConfirmModal(false));
 el.confirmBackdrop.addEventListener("click", () => closeConfirmModal(false));
 el.confirmOkBtn.addEventListener("click", () => closeConfirmModal(true));
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (activeConfirmResolver) closeConfirmModal(false);
+    else if (!el.lightboxBackdrop.hidden) closeLightbox();
+    else if (!el.fileModal.hidden) closeFileModal();
     else if (!el.quotaSheet.hidden) closeQuotaSheet();
     else if (!el.configSheet.hidden) closeConfigSheet();
   }
@@ -2633,6 +3184,47 @@ el.scrollBottomBtn.addEventListener("click", () => {
 });
 
 el.messages.addEventListener("click", async (ev) => {
+  const fileTrigger = ev.target.closest("a.md-file-link, .tool-open-file-btn, .tool-file-path.clickable");
+  if (fileTrigger && fileTrigger.dataset.filePath) {
+    ev.preventDefault();
+    const start = fileTrigger.dataset.lineStart ? Number(fileTrigger.dataset.lineStart) : null;
+    const end = fileTrigger.dataset.lineEnd ? Number(fileTrigger.dataset.lineEnd) : start;
+    openLocalFile(fileTrigger.dataset.filePath, {
+      lineStart: start,
+      lineEnd: end,
+      basePath: fileTrigger.dataset.fileBase || state.snapshot?.cwd || state.defaultCwd || "",
+    });
+    return;
+  }
+
+  const clickableImg = ev.target.closest(".msg-images img, img.md-inline-img");
+  if (clickableImg) {
+    const filePath = clickableImg.dataset.filePath || "";
+    openLightbox({
+      src: clickableImg.currentSrc || clickableImg.src,
+      caption: clickableImg.alt && clickableImg.alt !== "attachment" ? clickableImg.alt : (filePath || "图片预览"),
+      downloadUrl: filePath
+        ? `/api/files/raw?path=${encodeURIComponent(filePath)}&download=1`
+        : (clickableImg.currentSrc || clickableImg.src),
+    });
+    return;
+  }
+
+  const copyMsgBtn = ev.target.closest(".copy-msg-btn");
+  if (copyMsgBtn) {
+    try {
+      await navigator.clipboard.writeText(copyMsgBtn.dataset.copy || "");
+      const span = copyMsgBtn.querySelector("span");
+      if (span) {
+        span.textContent = "已复制";
+        setTimeout(() => (span.textContent = "复制"), 1400);
+      }
+    } catch {
+      showToast("复制失败，请手动选中");
+    }
+    return;
+  }
+
   const btn = ev.target.closest(".copy-code-btn");
   if (!btn) return;
   try {

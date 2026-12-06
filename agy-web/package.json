@@ -1,0 +1,14 @@
+{
+  "name": "agy-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:vendor": "bun run scripts/build-vendor.js"
+  },
+  "devDependencies": {
+    "dompurify": "^3.2.4",
+    "highlight.js": "^11.11.1",
+    "katex": "^0.16.21",
+    "marked": "^15.0.7"
+  }
+}
