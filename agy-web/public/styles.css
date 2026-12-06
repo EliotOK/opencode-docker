@@ -2754,8 +2754,10 @@ html, body {
 .file-image-stage {
   min-height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   padding: 20px;
   background-image:
     linear-gradient(45deg, rgba(128, 128, 128, 0.08) 25%, transparent 25%),
@@ -2768,12 +2770,21 @@ html, body {
 
 .file-image-stage img {
   max-width: 100%;
-  max-height: 68dvh;
+  max-height: 66dvh;
   border-radius: 10px;
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   cursor: zoom-in;
   background: transparent;
+}
+
+.file-image-hint {
+  font-size: 12px;
+  color: var(--text-subtle);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
 }
 
 .file-binary-card {
@@ -2826,7 +2837,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px;
+  padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
 }
 
 .lightbox-modal {
@@ -2843,21 +2854,23 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 6px 10px;
-  background: rgba(23, 26, 34, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(23, 26, 34, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 12px;
   color: #f3f4f6;
+  min-width: 0;
 }
 
 .lightbox-caption {
-  font-size: 13px;
+  font-size: 12.5px;
   font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  flex: 1;
 }
 
 .lightbox-actions {
@@ -2867,8 +2880,72 @@ html, body {
   flex-shrink: 0;
 }
 
+.lightbox-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.lightbox-zoom-btn,
+.lightbox-zoom-level {
+  border: none;
+  background: transparent;
+  color: #f3f4f6;
+  height: 28px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.lightbox-zoom-btn {
+  width: 28px;
+  font-weight: 700;
+  padding: 0;
+}
+
+.lightbox-zoom-level {
+  min-width: 46px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.lightbox-zoom-btn:hover:not(:disabled),
+.lightbox-zoom-level:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.lightbox-zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.lightbox-dl-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f3f4f6;
+}
+
+.lightbox-dl-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
 .lightbox-bar .icon-btn {
   color: #e5e7eb;
+}
+
+.lightbox-bar .icon-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
 }
 
 .lightbox-stage {
@@ -2877,7 +2954,19 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: auto;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.lightbox-stage.zoomed {
+  cursor: grab;
+}
+
+.lightbox-stage.dragging {
+  cursor: grabbing;
 }
 
 .lightbox-img {
@@ -2885,6 +2974,14 @@ html, body {
   max-height: 100%;
   object-fit: contain;
   border-radius: 10px;
+  transform-origin: center center;
+  will-change: transform;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.lightbox-img.animating {
+  transition: transform 0.16s ease-out;
 }
 
 .mobile-only {

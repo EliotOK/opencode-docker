@@ -209,14 +209,19 @@
       <div class="lightbox-bar">
         <span id="lightbox-caption" class="lightbox-caption"></span>
         <div class="lightbox-actions">
-          <a id="lightbox-download" class="file-chip-btn" href="#" download>下载</a>
+          <div class="lightbox-zoom-group" role="group" aria-label="缩放控制">
+            <button id="lightbox-zoom-out" class="lightbox-zoom-btn" type="button" title="缩小 (-)" aria-label="缩小">−</button>
+            <button id="lightbox-zoom-reset" class="lightbox-zoom-level" type="button" title="重置为适应屏幕 (0)">100%</button>
+            <button id="lightbox-zoom-in" class="lightbox-zoom-btn" type="button" title="放大 (+)" aria-label="放大">＋</button>
+          </div>
+          <a id="lightbox-download" class="file-chip-btn lightbox-dl-btn" href="#" download>下载</a>
           <button id="close-lightbox-btn" class="icon-btn" type="button" aria-label="关闭图片预览">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
       </div>
-      <div class="lightbox-stage">
-        <img id="lightbox-img" class="lightbox-img" src="" alt="">
+      <div id="lightbox-stage" class="lightbox-stage">
+        <img id="lightbox-img" class="lightbox-img" src="" alt="" draggable="false">
       </div>
     </div>
   </div>
