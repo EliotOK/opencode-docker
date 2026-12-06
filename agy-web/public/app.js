@@ -1049,6 +1049,67 @@ async function fetchQuota({ force = false, silent = true } = {}) {
 }
 
 // Plan checklist rendering
+const DISMISSED_DOCKS_KEY = "agy_web_dismissed_docks";
+const DISMISSED_DOCKS_MAX = 80;
+
+function readDismissedDocksStore() {
+  try {
+    const raw = localStorage.getItem(DISMISSED_DOCKS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDismissedDocksStore(store) {
+  try {
+    const entries = Object.entries(store);
+    if (entries.length > DISMISSED_DOCKS_MAX) {
+      entries.sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0));
+      store = Object.fromEntries(entries.slice(0, DISMISSED_DOCKS_MAX));
+    }
+    localStorage.setItem(DISMISSED_DOCKS_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function loadDismissedDocksForSession(sessionId) {
+  if (!sessionId) {
+    state.planDismissedSig = "";
+    state.activityDismissedSig = "";
+    return;
+  }
+  const entry = readDismissedDocksStore()[sessionId];
+  state.planDismissedSig = typeof entry?.plan === "string" ? entry.plan : "";
+  state.activityDismissedSig = typeof entry?.activity === "string" ? entry.activity : "";
+}
+
+function saveDismissedDockSig(sessionId, key, sig) {
+  if (!sessionId || (key !== "plan" && key !== "activity")) return;
+  const store = readDismissedDocksStore();
+  const prev = store[sessionId] && typeof store[sessionId] === "object" ? store[sessionId] : {};
+  const next = { ...prev, ts: Date.now() };
+  if (sig) next[key] = sig;
+  else delete next[key];
+  if (!next.plan && !next.activity) {
+    delete store[sessionId];
+  } else {
+    store[sessionId] = next;
+  }
+  writeDismissedDocksStore(store);
+}
+
+function clearDismissedDocksForSession(sessionId) {
+  if (!sessionId) return;
+  const store = readDismissedDocksStore();
+  if (sessionId in store) {
+    delete store[sessionId];
+    writeDismissedDocksStore(store);
+  }
+}
+
 function normalizePlanStatus(raw) {
   const s = String(raw || "pending").toLowerCase();
   if (s === "done" || s === "completed") return "completed";
@@ -1092,6 +1153,7 @@ function renderPlan() {
   }
   if (!allDone && state.planDismissedSig) {
     state.planDismissedSig = "";
+    saveDismissedDockSig(state.currentSessionId, "plan", "");
   }
 
   let details = el.planDock.querySelector("details.plan-card");
@@ -1140,6 +1202,7 @@ function renderPlan() {
       ev.preventDefault();
       ev.stopPropagation();
       state.planDismissedSig = sig;
+      saveDismissedDockSig(state.currentSessionId, "plan", sig);
       el.planDock.hidden = true;
     });
   }
@@ -1330,6 +1393,7 @@ function renderActivityDock() {
   }
   if (!allDone && state.activityDismissedSig) {
     state.activityDismissedSig = "";
+    saveDismissedDockSig(state.currentSessionId, "activity", "");
   }
 
   let details = el.activityDock.querySelector("details.activity-card");
@@ -1400,6 +1464,7 @@ function renderActivityDock() {
       ev.preventDefault();
       ev.stopPropagation();
       state.activityDismissedSig = sig;
+      saveDismissedDockSig(state.currentSessionId, "activity", sig);
       el.activityDock.hidden = true;
     });
   }
@@ -3042,8 +3107,7 @@ async function refreshSessions() {
 
 async function selectSession(sessionId, { reload = false } = {}) {
   state.currentSessionId = sessionId;
-  state.planDismissedSig = "";
-  state.activityDismissedSig = "";
+  loadDismissedDocksForSession(sessionId);
   state.activity = null;
   closeActivityDetail();
   renderActivityDock();
@@ -3074,9 +3138,9 @@ async function createNewSession() {
     const data = await api("/api/sessions", { method: "POST", body: JSON.stringify({}) });
     state.snapshot = data.snapshot;
     state.activity = null;
-    state.activityDismissedSig = "";
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
+    loadDismissedDocksForSession(state.currentSessionId);
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId);
@@ -3112,6 +3176,7 @@ async function deleteSessionItem(session) {
   try {
     state.deletingSessionId = session.sessionId;
     await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, { method: "DELETE" });
+    clearDismissedDocksForSession(session.sessionId);
     const wasCurrent = state.currentSessionId === session.sessionId;
     await refreshSessions();
     if (wasCurrent) {
@@ -3144,9 +3209,9 @@ async function forkCurrentSession() {
     });
     state.snapshot = data.snapshot;
     state.activity = null;
-    state.activityDismissedSig = "";
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
+    loadDismissedDocksForSession(state.currentSessionId);
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId, { silent: true });
@@ -3184,9 +3249,9 @@ async function rewindToMessage(messageId) {
     });
     state.snapshot = data.snapshot;
     state.activity = null;
-    state.activityDismissedSig = "";
     closeActivityDetail();
     state.currentSessionId = data.snapshot.sessionId;
+    loadDismissedDocksForSession(state.currentSessionId);
     localStorage.setItem("agy_web_last_session", state.currentSessionId);
     history.replaceState(null, "", `#session=${encodeURIComponent(state.currentSessionId)}`);
     subscribeWs(state.currentSessionId, { silent: true });
@@ -3656,6 +3721,7 @@ function handleWsMessage(msg) {
 
   if (msg.type === "session_deleted") {
     const deletedId = msg.sessionId;
+    if (deletedId) clearDismissedDocksForSession(deletedId);
     if (deletedId && deletedId === state.deletingSessionId) return;
     refreshSessions()
       .then(() => {
