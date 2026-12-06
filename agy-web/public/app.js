@@ -108,7 +108,6 @@ const el = {
   fileModeSourceBtn: document.getElementById("file-mode-source-btn"),
   fileWrapBtn: document.getElementById("file-wrap-btn"),
   fileCopyPathBtn: document.getElementById("file-copy-path-btn"),
-  fileCopyContentBtn: document.getElementById("file-copy-content-btn"),
   fileDownloadBtn: document.getElementById("file-download-btn"),
   fileViewerContent: document.getElementById("file-viewer-content"),
   lightboxBackdrop: document.getElementById("lightbox-backdrop"),
@@ -570,7 +569,6 @@ function renderFileViewer() {
     ? (!data.isMarkdown || fb.viewMode === "source")
     : (data.kind === "svg" && fb.viewMode === "source");
   el.fileWrapBtn.hidden = !isSourceShowing;
-  el.fileCopyContentBtn.hidden = typeof data.content !== "string";
   el.fileDownloadBtn.href = data.downloadUrl || data.rawUrl || "#";
   el.fileDownloadBtn.setAttribute("download", data.name || "");
 
@@ -3087,17 +3085,6 @@ el.fileCopyPathBtn.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(`${data.path}${lineSuffix}`);
     showToast("已复制文件路径");
-  } catch {
-    showToast("复制失败，请手动选中");
-  }
-});
-el.fileCopyContentBtn.addEventListener("click", async () => {
-  const content = state.fileBrowser.fileData?.content;
-  if (typeof content !== "string") return;
-  try {
-    await navigator.clipboard.writeText(content);
-    el.fileCopyContentBtn.textContent = "已复制";
-    setTimeout(() => (el.fileCopyContentBtn.textContent = "复制"), 1400);
   } catch {
     showToast("复制失败，请手动选中");
   }
