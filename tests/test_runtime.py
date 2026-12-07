@@ -623,6 +623,96 @@ def test_in_container_opencode_subagent_dispatch_script(tmp_path):
     ]
 
 
+def test_in_container_opencode_subagent_dispatch_json_mode(tmp_path):
+    dispatch = ROOT / "config" / "agy" / "skills" / "opencode-subagent" / "scripts" / "dispatch.sh"
+    tools = tmp_path / "stub-bin"
+    tools.mkdir()
+    opencode = tools / "opencode"
+    opencode.write_text(
+        '#!/bin/sh\n'
+        'if [ "${STUB_FAIL:-0}" = "1" ]; then\n'
+        '  printf \'%s\\n\' \'non-json warning line\'\n'
+        '  printf \'%s\\n\' \'{"type":"error","sessionID":"ses_err_001","error":{"message":"boom"}}\'\n'
+        '  exit 1\n'
+        'fi\n'
+        'printf \'%s\\n\' \'{"type":"step_start","sessionID":"ses_json_001","part":{"type":"step-start"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"tool_use","sessionID":"ses_json_001","part":{"tool":"read"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"text","sessionID":"ses_json_001","part":{"text":"你好，结构化输出"}}\'\n'
+        'printf \'%s\\n\' \'{"type":"step_finish","sessionID":"ses_json_001","part":{"tokens":{"input":50,"output":12,"reasoning":3}}}\'\n'
+    )
+    opencode.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{tools}:{env['PATH']}"
+
+    res = subprocess.run(
+        [str(dispatch), "-a", "general", "--json", "hello"],
+        env=env, text=True, capture_output=True, check=True,
+    )
+    assert res.stderr == ""
+    data = json.loads(res.stdout)
+    assert data == {
+        "ok": True,
+        "exit_code": 0,
+        "agent": "general",
+        "model": None,
+        "session_id": "ses_json_001",
+        "text": "你好，结构化输出",
+        "tools_used": ["read"],
+        "tokens": {"input": 50, "output": 12, "reasoning": 3},
+        "errors": [],
+        "raw_output": [],
+    }
+
+    # Failure preserves non-zero exit code while keeping stdout pure JSON.
+    fail_env = env.copy()
+    fail_env["STUB_FAIL"] = "1"
+    fail = subprocess.run(
+        [str(dispatch), "-m", "openai/gpt-6.2-sol-fast", "--json", "fail please"],
+        env=fail_env, text=True, capture_output=True,
+    )
+    assert fail.returncode == 1
+    assert fail.stderr == ""
+    fail_data = json.loads(fail.stdout)
+    assert fail_data == {
+        "ok": False,
+        "exit_code": 1,
+        "agent": None,
+        "model": "openai/gpt-6.2-sol-fast",
+        "session_id": "ses_err_001",
+        "text": "",
+        "tools_used": [],
+        "tokens": {"input": 0, "output": 0, "reasoning": 0},
+        "errors": [{"type": "error", "sessionID": "ses_err_001", "error": {"message": "boom"}}],
+        "raw_output": ["non-json warning line"],
+    }
+
+    # Python fallback path produces identical JSON output when bun is absent.
+    py_only_bin = tmp_path / "py-only-bin"
+    py_only_bin.mkdir()
+    for cmd_name in ("opencode",):
+        (py_only_bin / cmd_name).symlink_to(tools / cmd_name)
+    for cmd_name in ("bash", "sh", "cat", "mktemp", "rm", "python3"):
+        found = shutil.which(cmd_name)
+        if found:
+            (py_only_bin / cmd_name).symlink_to(found)
+    py_env = env.copy()
+    py_env["PATH"] = str(py_only_bin)
+    py_res = subprocess.run(
+        [str(dispatch), "-a", "general", "--json", "hello"],
+        env=py_env, text=True, capture_output=True, check=True,
+    )
+    assert json.loads(py_res.stdout) == data
+
+    # --json and --raw are mutually exclusive.
+    conflict = subprocess.run(
+        [str(dispatch), "--json", "--raw", "hello"],
+        env=env, text=True, capture_output=True,
+    )
+    assert conflict.returncode == 2
+    assert "--json and --raw" in conflict.stderr
+
+
 @pytest.mark.parametrize("compose_name,expected_space", [
     ("compose.runtime.yaml", "shared"),
     ("compose.yaml", "both"),

@@ -11,6 +11,7 @@ FORK=0
 AUTO=0
 STANDALONE=0
 RAW=0
+JSON_OUT=0
 ARCHIVE=1
 ATTACH_FILES=()
 PROMPT_ARGS=()
@@ -35,6 +36,7 @@ Options:
       --server <url>       OpenCode server URL (default: http://127.0.0.1:${OPENCODE_PORT:-4096})
       --standalone         Use a private OpenCode server instead of connecting to --server
       --no-archive         Do not pass --archived (show session in TUI session list)
+      --json               Print a single structured JSON summary object
       --raw                Print raw NDJSON stream instead of formatted summary
   -h, --help               Show this help
 EOF
@@ -53,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --server) SERVER_URL="$2"; shift 2 ;;
     --standalone) STANDALONE=1; shift ;;
     --no-archive) ARCHIVE=0; shift ;;
+    --json) JSON_OUT=1; shift ;;
     --raw) RAW=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; PROMPT_ARGS+=("$@"); break ;;
@@ -64,6 +67,11 @@ while [[ $# -gt 0 ]]; do
     *) PROMPT_ARGS+=("$1"); shift ;;
   esac
 done
+
+if [[ $RAW -eq 1 && $JSON_OUT -eq 1 ]]; then
+  echo "Error: --json and --raw cannot be used together." >&2
+  exit 2
+fi
 
 if ! command -v opencode >/dev/null 2>&1; then
   echo "Error: opencode CLI not found on PATH." >&2
@@ -137,8 +145,9 @@ set -e
 if command -v bun >/dev/null 2>&1; then
   bun -e '
     const fs = require("fs");
-    const [path, rcStr, agent, model] = process.argv.slice(1);
+    const [path, rcStr, agentArg, modelArg, jsonOutStr] = process.argv.slice(1);
     const rc = Number(rcStr);
+    const jsonOut = jsonOutStr === "1";
     const content = fs.readFileSync(path, "utf8");
     let sessionId = null;
     const texts = [];
@@ -168,7 +177,7 @@ if command -v bun >/dev/null 2>&1; then
         const name = part.tool || part.name || obj.tool;
         if (name) tools.push(String(name));
       } else if (evType === "error") {
-        errors.push(JSON.stringify(obj));
+        errors.push(obj);
       } else if (evType === "step_finish") {
         const tk = part.tokens;
         if (tk && typeof tk === "object") {
@@ -179,7 +188,24 @@ if command -v bun >/dev/null 2>&1; then
       }
     }
 
-    console.log(`agent: ${agent} | model: ${model}`);
+    if (jsonOut) {
+      const payload = {
+        ok: rc === 0 && errors.length === 0,
+        exit_code: rc,
+        agent: agentArg || null,
+        model: modelArg || null,
+        session_id: sessionId,
+        text: texts.join("\n"),
+        tools_used: tools,
+        tokens,
+        errors,
+        raw_output: rawNonJson,
+      };
+      console.log(JSON.stringify(payload, null, 2));
+      process.exit(rc);
+    }
+
+    console.log(`agent: ${agentArg || "default"} | model: ${modelArg || "agent-default"}`);
     if (sessionId) console.log(`session_id: ${sessionId}`);
     if (tools.length) console.log(`tools_used: ${tools.join(", ")}`);
     if (tokens.input || tokens.output || tokens.reasoning) {
@@ -189,21 +215,22 @@ if command -v bun >/dev/null 2>&1; then
     if (texts.length) console.log(texts.join("\n"));
     if (errors.length) {
       console.error("\n[ERRORS]");
-      console.error(errors.join("\n"));
+      console.error(errors.map((e) => JSON.stringify(e)).join("\n"));
     }
     if (rawNonJson.length && (rc !== 0 || texts.length === 0)) {
       console.log("\n[RAW OUTPUT]");
       console.log(rawNonJson.join("\n"));
     }
     process.exit(rc);
-  ' "$TMP_OUT" "$RC" "${AGENT:-default}" "${MODEL:-agent-default}"
+  ' "$TMP_OUT" "$RC" "$AGENT" "$MODEL" "$JSON_OUT"
 elif command -v python3 >/dev/null 2>&1; then
-  python3 - "$TMP_OUT" "$RC" "${AGENT:-default}" "${MODEL:-agent-default}" <<'PY'
+  python3 - "$TMP_OUT" "$RC" "$AGENT" "$MODEL" "$JSON_OUT" <<'PY'
 import json
 import sys
 
-path, rc_str, agent, model = sys.argv[1:5]
+path, rc_str, agent_arg, model_arg, json_out_str = sys.argv[1:6]
 rc = int(rc_str)
+json_out = json_out_str == "1"
 
 session_id = None
 texts = []
@@ -224,18 +251,18 @@ with open(path, "r", encoding="utf-8", errors="replace") as f:
             continue
         if not session_id and isinstance(obj, dict) and obj.get("sessionID"):
             session_id = obj["sessionID"]
-        ev_type = obj.get("type")
-        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        ev_type = obj.get("type") if isinstance(obj, dict) else None
+        part = obj.get("part") if isinstance(obj, dict) and isinstance(obj.get("part"), dict) else {}
         if ev_type == "text":
             t = part.get("text")
             if t:
-                texts.append(t)
+                texts.append(str(t))
         elif ev_type in ("tool_use", "tool_call", "tool"):
             name = part.get("tool") or part.get("name") or obj.get("tool")
             if name:
                 tools.append(str(name))
         elif ev_type == "error":
-            errors.append(json.dumps(obj, ensure_ascii=False))
+            errors.append(obj)
         elif ev_type == "step_finish":
             tk = part.get("tokens")
             if isinstance(tk, dict):
@@ -243,7 +270,23 @@ with open(path, "r", encoding="utf-8", errors="replace") as f:
                 tokens["output"] += int(tk.get("output", 0) or 0)
                 tokens["reasoning"] += int(tk.get("reasoning", 0) or 0)
 
-print(f"agent: {agent} | model: {model}")
+if json_out:
+    payload = {
+        "ok": rc == 0 and len(errors) == 0,
+        "exit_code": rc,
+        "agent": agent_arg or None,
+        "model": model_arg or None,
+        "session_id": session_id,
+        "text": "\n".join(texts),
+        "tools_used": tools,
+        "tokens": tokens,
+        "errors": errors,
+        "raw_output": raw_non_json,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.exit(rc)
+
+print(f"agent: {agent_arg or 'default'} | model: {model_arg or 'agent-default'}")
 if session_id:
     print(f"session_id: {session_id}")
 if tools:
@@ -255,7 +298,7 @@ if texts:
     print("\n".join(texts))
 if errors:
     print("\n[ERRORS]", file=sys.stderr)
-    print("\n".join(errors), file=sys.stderr)
+    print("\n".join(json.dumps(e, ensure_ascii=False) for e in errors), file=sys.stderr)
 if raw_non_json and (rc != 0 or not texts):
     print("\n[RAW OUTPUT]")
     print("\n".join(raw_non_json))
@@ -263,6 +306,10 @@ if raw_non_json and (rc != 0 or not texts):
 sys.exit(rc)
 PY
 else
+  if [[ $JSON_OUT -eq 1 ]]; then
+    echo "Error: --json requires bun or python3." >&2
+    exit 1
+  fi
   cat "$TMP_OUT"
   exit "$RC"
 fi

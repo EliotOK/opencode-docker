@@ -13,11 +13,11 @@ Use this skill when `agy` runs inside an `opencode-docker` container and delegat
 
 ## Core Helper Script
 
-Always prefer running [dispatch.sh](./scripts/dispatch.sh) rather than hand-assembling `opencode run` flags. It connects to `http://127.0.0.1:${OPENCODE_PORT:-4096}`, passes multi-line prompts safely over stdin, sets `--archived` so TUI session lists stay clean, and parses the NDJSON output to return `session_id`, tools used, token counts, and final text.
+Always prefer running [dispatch.sh](./scripts/dispatch.sh) rather than hand-assembling `opencode run` flags. It connects to `http://127.0.0.1:${OPENCODE_PORT:-4096}`, passes multi-line prompts safely over stdin, sets `--archived` so TUI session lists stay clean, and parses the NDJSON output to return `session_id`, tools used, token counts, and final text. Pass `--json` to emit a single structured JSON summary (`ok`, `exit_code`, `agent`, `model`, `session_id`, `text`, `tools_used`, `tokens`, `errors`, `raw_output`) on stdout.
 
 ```bash
 "$HOME/.gemini/config/skills/opencode-subagent/scripts/dispatch.sh" \
-  -a general --auto \
+  -a general --auto --json \
   "Inspect the test failures in tests/ and summarize root causes."
 ```
 
