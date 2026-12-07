@@ -1142,7 +1142,7 @@ test("agy-web maps update_steps to plan dock, unwraps tool outputs, and hydrates
   }
 });
 
-test("agy-web serves local file browser API safely across workspace and symlinked artifacts root", async () => {
+test("agy-web serves local file browser API openly by default and supports optional root restriction", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-web-files-"));
   const workspaceDir = path.join(dir, "workspace");
   const realBrainDir = path.join(dir, "real-brain");
@@ -1162,7 +1162,8 @@ test("agy-web serves local file browser API safely across workspace and symlinke
   await writeFile(path.join(workspaceDir, "docs", "blob.bin"), Buffer.from([0x01, 0x00, 0x02, 0x00, 0xff]));
   await writeFile(path.join(workspaceDir, "docs", "huge.txt"), "a".repeat(600 * 1024));
   await writeFile(path.join(realBrainDir, "conv-1", "plan.md"), "# Artifact Plan\n");
-  await writeFile(path.join(outsideDir, "secret.txt"), "do not leak\n");
+  await writeFile(path.join(outsideDir, "secret.txt"), "outside note\n");
+  await writeFile(path.join(outsideDir, "sibling.txt"), "sibling note\n");
   await symlink(path.join(outsideDir, "secret.txt"), path.join(workspaceDir, "escape-link.txt"));
 
   const mockPath = path.join(dir, "mock-acp.js");
@@ -1176,8 +1177,18 @@ test("agy-web serves local file browser API safely across workspace and symlinke
     password: "pw",
     acpCommand: ["bun", mockPath],
   });
+  const restricted = startAgyWeb({
+    host: "127.0.0.1",
+    port: 0,
+    cwd: workspaceDir,
+    brainRoot: linkedBrainDir,
+    restrictToRoots: true,
+    password: "pw",
+    acpCommand: ["bun", mockPath],
+  });
   const auth = { Authorization: "Basic " + Buffer.from("u:pw").toString("base64") };
   const url = (p) => new URL(p, instance.url);
+  const restrictedUrl = (p) => new URL(p, restricted.url);
 
   try {
     // Unauthenticated requests are blocked.
@@ -1198,16 +1209,25 @@ test("agy-web serves local file browser API safely across workspace and symlinke
     expect(katexFont.headers.get("content-type")).toBe("font/woff2");
     expect((await fetch(url("/vendor/../server.js"), { headers: auth })).status).toBe(404);
 
-    // Directory listing sorts dirs first, hides dot-files by default, and drops escaping symlinks.
+    // Default open mode exposes workspace/artifacts/fs quick roots, allows navigating above workspace,
+    // sorts dirs first, hides dot-files by default, and includes external symlinks.
     const listDefault = await (await fetch(url("/api/files/list"), { headers: auth })).json();
-    expect(listDefault.isRoot).toBe(true);
+    expect(listDefault.isRoot).toBe(false);
+    expect(listDefault.parentPath).toBe(dir);
     expect(listDefault.hiddenCount).toBe(1);
-    expect(listDefault.entries.map((e) => e.name)).toEqual(["docs", "hello.js"]);
-    expect(listDefault.roots.map((r) => r.id)).toEqual(["workspace", "artifacts"]);
+    expect(listDefault.entries.map((e) => e.name)).toEqual(["docs", "escape-link.txt", "hello.js"]);
+    expect(listDefault.roots.map((r) => r.id)).toEqual(["workspace", "artifacts", "fs"]);
 
     const listHidden = await (await fetch(url("/api/files/list?showHidden=1"), { headers: auth })).json();
     expect(listHidden.entries.some((e) => e.name === ".hidden-note")).toBe(true);
-    expect(listHidden.entries.some((e) => e.name === "escape-link.txt")).toBe(false);
+    expect(listHidden.entries.some((e) => e.name === "escape-link.txt")).toBe(true);
+
+    // Navigating to filesystem root `/` sets isRoot=true and parentPath=null.
+    const listFsRoot = await (await fetch(url("/api/files/list?path=%2F"), { headers: auth })).json();
+    expect(listFsRoot.isRoot).toBe(true);
+    expect(listFsRoot.parentPath).toBeNull();
+    expect(listFsRoot.rootId).toBe("fs");
+    expect(listFsRoot.displayPath).toBe("/");
 
     // Read file via file:// URL with percent-encoded Chinese filename and line fragment.
     const encodedUri = `file://${workspaceDir}/docs/${encodeURIComponent("笔记.md")}#L1-L3`;
@@ -1273,17 +1293,60 @@ test("agy-web serves local file browser API safely across workspace and symlinke
     expect(dlMd.headers.get("content-disposition")).toContain("attachment;");
     expect(dlMd.headers.get("content-disposition")).toContain(encodeURIComponent("笔记.md"));
 
-    // Path traversal, outside absolute path, and escaping symlinks are all forbidden.
-    expect((await fetch(url("/api/files/read?path=../outside/secret.txt"), { headers: auth })).status).toBe(403);
+    // Default open mode allows reading outside workspace via relative traversal, absolute path, external symlink, and outside base.
+    const outsideRel = await (
+      await fetch(url("/api/files/read?path=../outside/secret.txt"), { headers: auth })
+    ).json();
+    expect(outsideRel.kind).toBe("text");
+    expect(outsideRel.rootId).toBe("fs");
+    expect(outsideRel.displayPath).toBe(path.join(outsideDir, "secret.txt"));
+    expect(outsideRel.content).toBe("outside note\n");
+
+    const outsideAbs = await (
+      await fetch(url(`/api/files/read?path=${encodeURIComponent(path.join(outsideDir, "secret.txt"))}`), {
+        headers: auth,
+      })
+    ).json();
+    expect(outsideAbs.content).toBe("outside note\n");
+
+    const outsideBaseRel = await (
+      await fetch(
+        url(`/api/files/read?path=sibling.txt&base=${encodeURIComponent(path.join(outsideDir, "secret.txt"))}`),
+        { headers: auth },
+      )
+    ).json();
+    expect(outsideBaseRel.content).toBe("sibling note\n");
+
+    const escapeLinkRead = await (
+      await fetch(url("/api/files/read?path=escape-link.txt"), { headers: auth })
+    ).json();
+    expect(escapeLinkRead.content).toBe("outside note\n");
+
+    const escapeLinkRaw = await fetch(url("/api/files/raw?path=escape-link.txt"), { headers: auth });
+    expect(escapeLinkRaw.status).toBe(200);
+    expect(await escapeLinkRaw.text()).toBe("outside note\n");
+
+    // Non-regular device files are rejected cleanly instead of blocking.
+    expect((await fetch(url("/api/files/read?path=%2Fdev%2Fnull"), { headers: auth })).status).toBe(400);
+
+    // Optional strict mode (`restrictToRoots: true`) restores workspace+artifacts boundary enforcement.
+    const restrictedList = await (await fetch(restrictedUrl("/api/files/list"), { headers: auth })).json();
+    expect(restrictedList.isRoot).toBe(true);
+    expect(restrictedList.parentPath).toBeNull();
+    expect(restrictedList.roots.map((r) => r.id)).toEqual(["workspace", "artifacts"]);
+    expect(restrictedList.entries.map((e) => e.name)).toEqual(["docs", "hello.js"]);
+
+    expect((await fetch(restrictedUrl("/api/files/read?path=../outside/secret.txt"), { headers: auth })).status).toBe(403);
     expect(
-      (await fetch(url(`/api/files/read?path=${encodeURIComponent(path.join(outsideDir, "secret.txt"))}`), {
+      (await fetch(restrictedUrl(`/api/files/read?path=${encodeURIComponent(path.join(outsideDir, "secret.txt"))}`), {
         headers: auth,
       })).status,
     ).toBe(403);
-    expect((await fetch(url("/api/files/read?path=escape-link.txt"), { headers: auth })).status).toBe(403);
-    expect((await fetch(url("/api/files/raw?path=escape-link.txt"), { headers: auth })).status).toBe(403);
+    expect((await fetch(restrictedUrl("/api/files/read?path=escape-link.txt"), { headers: auth })).status).toBe(403);
+    expect((await fetch(restrictedUrl("/api/files/raw?path=escape-link.txt"), { headers: auth })).status).toBe(403);
   } finally {
     await instance.stop(true);
+    await restricted.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
 });

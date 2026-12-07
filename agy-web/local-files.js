@@ -1,4 +1,4 @@
-import { open, readdir, realpath, stat } from "node:fs/promises";
+import { access, constants as fsConstants, open, readdir, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -187,7 +187,7 @@ async function safeRealpath(p) {
   }
 }
 
-export async function resolveAllowedRoots({ cwd, brainRoot, extraRoots = [] } = {}) {
+export async function resolveAllowedRoots({ cwd, brainRoot, extraRoots = [], restrictToRoots = false } = {}) {
   const rawDefs = [];
   if (cwd) {
     rawDefs.push({ id: "workspace", label: "工作区", logicalPath: path.resolve(cwd) });
@@ -200,6 +200,10 @@ export async function resolveAllowedRoots({ cwd, brainRoot, extraRoots = [] } = 
     if (typeof r === "string" && r.trim()) {
       rawDefs.push({ id: `extra_${i}`, label: path.basename(r) || r, logicalPath: path.resolve(r) });
     }
+  }
+  if (!restrictToRoots) {
+    const fsRoot = path.parse(cwd ? path.resolve(cwd) : process.cwd()).root || "/";
+    rawDefs.push({ id: "fs", label: fsRoot, logicalPath: fsRoot });
   }
 
   const seenReal = new Set();
@@ -228,18 +232,22 @@ function buildBreadcrumbs(root, relPath) {
   return crumbs;
 }
 
-export async function resolveSafeLocalPath(rawPath, { cwd, brainRoot, extraRoots = [], basePath = "" } = {}) {
-  const roots = await resolveAllowedRoots({ cwd, brainRoot, extraRoots });
-  if (!roots.length) {
+export async function resolveSafeLocalPath(
+  rawPath,
+  { cwd, brainRoot, extraRoots = [], basePath = "", restrictToRoots = false } = {},
+) {
+  const roots = await resolveAllowedRoots({ cwd, brainRoot, extraRoots, restrictToRoots });
+  if (restrictToRoots && !roots.length) {
     throw makeHttpError(500, "未配置可浏览的工作目录。");
   }
 
-  let effectiveBase = cwd || roots[0].logicalPath;
+  const defaultDir = cwd || roots[0]?.logicalPath || process.cwd();
+  let effectiveBase = defaultDir;
   if (basePath && typeof basePath === "string") {
     try {
       const baseCandidate = normalizeRequestedPath(basePath, { defaultDir: effectiveBase });
       const baseReal = await realpath(baseCandidate);
-      if (roots.some((r) => isWithinDir(baseReal, r.realPath))) {
+      if (!restrictToRoots || roots.some((r) => isWithinDir(baseReal, r.realPath))) {
         const baseStat = await stat(baseReal);
         effectiveBase = baseStat.isDirectory() ? baseReal : path.dirname(baseReal);
       }
@@ -248,7 +256,7 @@ export async function resolveSafeLocalPath(rawPath, { cwd, brainRoot, extraRoots
     }
   }
 
-  const candidate = normalizeRequestedPath(rawPath, { defaultDir: cwd || roots[0].logicalPath, baseDir: effectiveBase });
+  const candidate = normalizeRequestedPath(rawPath, { defaultDir, baseDir: effectiveBase });
 
   let targetReal;
   try {
@@ -264,29 +272,37 @@ export async function resolveSafeLocalPath(rawPath, { cwd, brainRoot, extraRoots
   }
 
   // Prefer the deepest matching root when roots overlap.
-  const matched = roots
+  let matched = roots
     .filter((r) => isWithinDir(targetReal, r.realPath))
     .sort((a, b) => b.realPath.length - a.realPath.length)[0];
 
   if (!matched) {
-    throw makeHttpError(403, "该路径位于允许浏览的工作区范围之外。");
+    if (restrictToRoots) {
+      throw makeHttpError(403, "该路径位于允许浏览的工作区范围之外。");
+    }
+    const fsRoot = path.parse(targetReal).root || "/";
+    matched = { id: "fs", label: fsRoot, logicalPath: fsRoot, realPath: fsRoot };
   }
 
   const rel = path.relative(matched.realPath, targetReal);
   const logicalPath = rel ? path.join(matched.logicalPath, rel) : matched.logicalPath;
   const relPosix = rel ? rel.split(path.sep).join("/") : "";
-  const isRoot = !rel;
-  const parentPath = isRoot ? null : path.dirname(logicalPath);
+  const parentCandidate = path.dirname(logicalPath);
+  const atFsRoot = parentCandidate === logicalPath;
+  const isRoot = restrictToRoots ? !rel : atFsRoot;
+  const parentPath = isRoot ? null : parentCandidate;
   const displayPath = matched.id === "workspace"
     ? (relPosix || path.basename(matched.logicalPath) || "/")
-    : (relPosix ? `${matched.label}/${relPosix}` : matched.label);
+    : matched.id === "fs"
+      ? (relPosix ? `/${relPosix}` : matched.label)
+      : (relPosix ? `${matched.label}/${relPosix}` : matched.label);
 
   return {
     realPath: targetReal,
     logicalPath,
     relPath: relPosix,
     displayPath,
-    name: isRoot ? (path.basename(matched.logicalPath) || matched.label) : path.basename(targetReal),
+    name: !rel ? (path.basename(matched.logicalPath) || matched.label) : path.basename(targetReal),
     root: matched,
     roots,
     isRoot,
@@ -320,6 +336,7 @@ export async function listLocalDirectory(rawPath, options = {}) {
   const {
     showHidden = false,
     maxEntries = DEFAULT_MAX_LIST_ENTRIES,
+    restrictToRoots = false,
   } = options;
   const resolved = await resolveSafeLocalPath(rawPath, options);
   const dirStat = await stat(resolved.realPath);
@@ -327,7 +344,15 @@ export async function listLocalDirectory(rawPath, options = {}) {
     throw makeHttpError(400, "指定路径不是目录。");
   }
 
-  const dirents = await readdir(resolved.realPath, { withFileTypes: true });
+  let dirents;
+  try {
+    dirents = await readdir(resolved.realPath, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM") {
+      throw makeHttpError(403, "没有权限访问该目录。");
+    }
+    throw err;
+  }
   let hiddenCount = 0;
   const items = [];
 
@@ -347,8 +372,7 @@ export async function listLocalDirectory(rawPath, options = {}) {
     try {
       if (isSymlink) {
         const linkTargetReal = await realpath(entryRealCandidate);
-        // Hide symlinks that escape allowed roots so the browser cannot follow them out.
-        if (!resolved.roots.some((r) => isWithinDir(linkTargetReal, r.realPath))) {
+        if (restrictToRoots && !resolved.roots.some((r) => isWithinDir(linkTargetReal, r.realPath))) {
           continue;
         }
         const targetStat = await stat(linkTargetReal);
@@ -423,6 +447,9 @@ export async function readLocalFile(rawPath, options = {}) {
       breadcrumbs: resolved.breadcrumbs,
     };
   }
+  if (!fileStat.isFile()) {
+    throw makeHttpError(400, "只能预览普通文件或目录。");
+  }
 
   const ext = path.extname(resolved.name).toLowerCase();
   const mimeType = detectMimeType(resolved.name);
@@ -461,10 +488,20 @@ export async function readLocalFile(rawPath, options = {}) {
 
   // Read up to maxTextBytes + 1 bytes to inspect binary vs text and truncation.
   const readLimit = Math.max(1024, maxTextBytes);
-  const fh = await open(resolved.realPath, "r");
+  let fh;
+  try {
+    fh = await open(resolved.realPath, "r");
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM") {
+      throw makeHttpError(403, "没有权限读取该文件。");
+    }
+    throw err;
+  }
   let buf;
   try {
-    const allocSize = Math.min(fileStat.size, readLimit + 1);
+    const allocSize = fileStat.size > 0
+      ? Math.min(fileStat.size, readLimit + 1)
+      : Math.min(64 * 1024, readLimit + 1);
     buf = Buffer.alloc(allocSize);
     let offset = 0;
     while (offset < allocSize) {
@@ -506,6 +543,14 @@ export async function openRawLocalFile(rawPath, options = {}) {
   const fileStat = await stat(resolved.realPath);
   if (!fileStat.isFile()) {
     throw makeHttpError(400, "只能读取普通文件内容。");
+  }
+  try {
+    await access(resolved.realPath, fsConstants.R_OK);
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM") {
+      throw makeHttpError(403, "没有权限读取该文件。");
+    }
+    throw err;
   }
   const ext = path.extname(resolved.name).toLowerCase();
   const mimeType = detectMimeType(resolved.name);

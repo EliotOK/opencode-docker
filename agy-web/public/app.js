@@ -461,7 +461,7 @@ function renderFileBreadcrumbs() {
     return;
   }
   crumbs.forEach((crumb, idx) => {
-    if (idx > 0) {
+    if (idx > 0 && !(idx === 1 && crumbs[0].name === "/")) {
       const sep = document.createElement("span");
       sep.className = "file-crumb-sep";
       sep.textContent = "/";

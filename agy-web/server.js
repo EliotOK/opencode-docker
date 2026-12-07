@@ -137,6 +137,7 @@ export function startAgyWeb(options = {}) {
   const cwd = path.resolve(options.cwd || process.cwd());
   const brainRoot = options.brainRoot || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
   const extraRoots = Array.isArray(options.extraRoots) ? options.extraRoots : [];
+  const restrictToRoots = Boolean(options.restrictToRoots);
   const publicDir = options.publicDir || path.join(import.meta.dir, "public");
   const auth = createAuthHelper({
     username: options.username ?? "",
@@ -288,7 +289,13 @@ export function startAgyWeb(options = {}) {
 
       if (pathname.startsWith("/api/")) {
         try {
-          return await handleApi(req, url, bridge, { cwd, brainRoot, extraRoots }, authResult.setCookie);
+          return await handleApi(
+            req,
+            url,
+            bridge,
+            { cwd, brainRoot, extraRoots, restrictToRoots },
+            authResult.setCookie,
+          );
         } catch (err) {
           const status = Number.isInteger(err?.status) ? err.status : 500;
           return jsonResponse({ error: err?.message || "服务内部错误" }, { status, setCookie: authResult.setCookie });
@@ -418,7 +425,7 @@ export function startAgyWeb(options = {}) {
 }
 
 async function handleApi(req, url, bridge, fileContext, setCookie) {
-  const { cwd: defaultCwd, brainRoot, extraRoots = [] } = fileContext;
+  const { cwd: defaultCwd, brainRoot, extraRoots = [], restrictToRoots = false } = fileContext;
   const { pathname } = url;
   const method = req.method;
 
@@ -432,6 +439,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       extraRoots,
       basePath,
       showHidden,
+      restrictToRoots,
     });
     return jsonResponse(listing, { setCookie });
   }
@@ -449,6 +457,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       brainRoot,
       extraRoots,
       basePath,
+      restrictToRoots,
     });
     return jsonResponse(payload, { setCookie });
   }
@@ -467,6 +476,7 @@ async function handleApi(req, url, bridge, fileContext, setCookie) {
       brainRoot,
       extraRoots,
       basePath,
+      restrictToRoots,
     });
     const file = Bun.file(info.realPath);
     const headers = {
@@ -647,6 +657,7 @@ if (import.meta.main) {
       username: { type: "string" },
       password: { type: "string" },
       "no-auth": { type: "boolean", default: false },
+      "restrict-files": { type: "boolean", default: false },
     },
   });
 
@@ -661,8 +672,10 @@ if (import.meta.main) {
   const password = values["no-auth"]
     ? ""
     : (values.password ?? process.env.AGY_WEB_PASSWORD ?? process.env.OPENCODE_SERVER_PASSWORD ?? "");
+  const restrictEnv = (process.env.AGY_WEB_RESTRICT_FILES || "").trim().toLowerCase();
+  const restrictToRoots = Boolean(values["restrict-files"] || restrictEnv === "1" || restrictEnv === "true");
 
-  const instance = startAgyWeb({ host, port, cwd, agent, username, password });
+  const instance = startAgyWeb({ host, port, cwd, agent, username, password, restrictToRoots });
   const authLabel = password ? "Basic Auth enabled" : "no auth";
   console.log(`Agy WebUI listening on http://${host}:${instance.port} (cwd=${cwd}, ${authLabel})`);
 
