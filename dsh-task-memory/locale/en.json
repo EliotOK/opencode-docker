@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Task memory",
+    "description": "Resume tasks across sessions from searchable SQLite cards, including corrections and links to original user messages. Add the bundle in Plugins, configure a workspace and preset mapping, then ask in Chat to recall a task. The Host reads local memory and permitted DSH history; recalled excerpts are shown to the session’s model. Turning it off hides the memory tools without deleting saved cards."
+  }
+}

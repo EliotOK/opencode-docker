@@ -987,6 +987,16 @@ instructions. Configure `MEMORY_CLI` and `MEMORY_ROOT` alongside it. It describe
 when to recall/record, how to page reads, and how to preserve user recording
 preferences. The skill is opt-in and is not added to neutral runtime defaults.
 
+### DeepSeek Harness Task Memory
+
+The [DSH Task memory bundle](dsh-task-memory/README.md) adds scoped recall,
+literal search, paged reads, and revision-checked topic cards to DeepSeek
+Harness. It calls `memory.sh` against an explicitly configured SQLite root and
+uses DSH user-message event IDs as evidence. A fresh session can recover a
+corrected goal by searching for the earlier wording retained in the same card’s
+superseded history. The bundle starts inert; see its setup guide for workspace
+and preset mapping. It does not install an MCP server or migrate the store.
+
 ### Antigravity and Other MCP Clients
 
 [`memory-mcp.sh`](memory-mcp.sh) exposes the same `MemoryStore` as a local stdio
